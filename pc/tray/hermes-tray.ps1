@@ -153,8 +153,81 @@ function Start-Relay {
     Stop-Relay; Start-Sleep -Milliseconds 500
     Start-Process $PyW -ArgumentList "-I", "`"$RelayPy`"" -WorkingDirectory $Launch -WindowStyle Hidden | Out-Null
 }
+# ---- gateway lifecycle ----------------------------------------------------------------------
+# 'gateway ensure' is the documented start (never installs; replaces a stale owner). Exit codes: 0 ready,
+# 2 invalid, 3 incompatible, 4 auth/profile mismatch, 5 deadline, 6 draining/update-paused, 7 inaccessible.
+# It runs detached so the UI never blocks; its outcome is logged, and Check-Gateway confirms it. Retries use
+# backoff 5 s, 15 s, then 60 s for good. Every attempt is logged to phone-relay.log with the [gw] tag.
+$script:gwEns = $null; $script:gwTries = 0; $script:gwNext = [datetime]::MinValue
+$script:gwVerify = [datetime]::MinValue; $script:gwRecovering = $false; $script:gwFailToast = $false
+$GwOut = Join-Path $Launch "gateway-ensure.out"; $GwErr = Join-Path $Launch "gateway-ensure.err"
+function Write-GwLog([string]$msg) {
+    try { Add-Content -Path $Log -Value ("{0} [gw] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg) } catch {}
+}
+function Get-GwBackoff {
+    $d = @(5, 15, 60); $i = [Math]::Min([Math]::Max($script:gwTries, 1), $d.Count) - 1
+    return $d[$i]
+}
+function Write-GwOutput {
+    foreach ($f in $GwOut, $GwErr) {
+        if (Test-Path $f) {
+            $t = (Get-Content $f -Raw -ErrorAction SilentlyContinue)
+            if ($t -and $t.Trim()) {
+                $r = $t.Trim() -replace '(?i)(bearer|token|key|secret|password)(["'':=\s]+)\S+', '$1$2<redacted>'
+                Write-GwLog ("  " + $r)
+            }
+        }
+    }
+}
+function Start-GatewayEnsure([string]$why) {
+    if ($script:gwEns -and -not $script:gwEns.HasExited) { return }
+    $script:gwTries++
+    if ($script:gwTries -eq 1) { $script:gwRecovering = $true }
+    Write-GwLog "ensure attempt $($script:gwTries) ($why)"
+    try {
+        $script:gwEns = Start-Process $Hermes -ArgumentList "gateway", "ensure", "--json", "--timeout", "60" -WindowStyle Hidden -PassThru -RedirectStandardOutput $GwOut -RedirectStandardError $GwErr
+    } catch {
+        $script:gwEns = $null
+        Write-GwLog "ensure could not be started: $($_.Exception.Message)"
+        Set-GwRetry
+    }
+}
+function Set-GwRetry {
+    $s = Get-GwBackoff
+    $script:gwNext = (Get-Date).AddSeconds($s)
+    Write-GwLog "next attempt in $s s"
+    if ($script:gwTries -ge 5 -and -not $script:gwFailToast) {
+        $script:gwFailToast = $true
+        $toast.Show(8000, "Hermes Android", (T "Gateway could not be started after $($script:gwTries) attempts. See phone-relay.log." "Gateway 连续 $($script:gwTries) 次启动失败，请查看 phone-relay.log。"), "Warning")
+    }
+}
+# Called every second: collect a finished 'ensure'. Exit 0 is not readiness: Update-GatewayRecovery verifies it.
+function Watch-GatewayEnsure {
+    $p = $script:gwEns
+    if (-not $p -or -not $p.HasExited) { return }
+    $script:gwEns = $null
+    Write-GwLog "ensure exited with code $($p.ExitCode)"
+    Write-GwOutput
+    if ($p.ExitCode -eq 0) { $script:gwVerify = (Get-Date).AddSeconds(30) }
+    else { Set-GwRetry }
+}
+# Called every Tick with the health check result. Clears the state once the gateway answers; if 'ensure'
+# reported ready but the health check still fails after 30 s, counts that as a failed attempt.
+function Update-GatewayRecovery([string]$gw) {
+    if ($gw -eq "ok") {
+        if ($script:gwRecovering) { Write-GwLog "gateway is up (health check ok)" }
+        $script:gwRecovering = $false; $script:gwTries = 0; $script:gwFailToast = $false
+        $script:gwVerify = [datetime]::MinValue; $script:gwNext = [datetime]::MinValue
+        return
+    }
+    if ($script:gwVerify -gt [datetime]::MinValue -and (Get-Date) -ge $script:gwVerify) {
+        $script:gwVerify = [datetime]::MinValue
+        Write-GwLog "ensure reported ready, but the health check still fails after 30 s"
+        Set-GwRetry
+    }
+}
 function Ensure-Gateway {
-    Start-Process $Hermes -ArgumentList "gateway", "ensure" -WindowStyle Hidden | Out-Null
+    Start-GatewayEnsure "start"
 }
 function Start-Tailscale {
     if ($script:AutoTs -and (Test-Path $TsFix)) { Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "`"$TsFix`"" -WindowStyle Hidden | Out-Null }
@@ -202,12 +275,25 @@ function Test-OtherHermes {
         }
     return $script:found
 }
+function Get-GatewayProcs {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*gateway run*" }
+}
+# Graceful first: 'gateway stop' drains the gateway, then wait up to 20 s for it to exit. Only a gateway still
+# alive after that is force-killed, and that is logged: a forced kill is recorded as UNCLEAN by the ledger.
 function Stop-Gateway {
-    & $Hermes gateway stop --all -y 2>$null | Out-Null
-    Start-Sleep -Milliseconds 800
-    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
-        Where-Object { $_.CommandLine -like "*gateway run*" } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    try {
+        $p = Start-Process $Hermes -ArgumentList "gateway", "stop", "--all", "-y" -WindowStyle Hidden -PassThru
+        if (-not $p.WaitForExit(60000)) { Write-GwLog "gateway stop did not return within 60 s" }
+        else { Write-GwLog "gateway stop exited with code $($p.ExitCode)" }
+    } catch { Write-GwLog "gateway stop could not be started: $($_.Exception.Message)" }
+    $deadline = (Get-Date).AddSeconds(20)
+    while (@(Get-GatewayProcs).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    $left = @(Get-GatewayProcs)
+    if ($left.Count -gt 0) {
+        Write-GwLog ("gateway still running 20 s after stop; force-killing pid(s) " + (($left | ForEach-Object { $_.ProcessId }) -join ", "))
+        $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
 }
 # Exit: stop our own children; only stop the gateway when nothing else Hermes is left running.
 function Exit-Tray {
@@ -263,8 +349,8 @@ function Repair-TaskbarAutoHide {
 }
 function Restart-Gateway {
     Stop-Gateway
-    Start-Sleep -Milliseconds 500
-    Ensure-Gateway
+    $script:gwTries = 0; $script:gwNext = [datetime]::MinValue; $script:gwFailToast = $false
+    Start-GatewayEnsure "restart"
 }
 function Restart-Relay {
     Stop-Relay
@@ -395,10 +481,10 @@ function Tick {
         $script:lastRelay = Get-Date
         Start-Relay
     }
-    # Gateway down (but the relay reachable): ensure it, at most once a minute.
-    if ($now.gw -ne "ok" -and $now.relay -eq "ok" -and ((Get-Date) - $script:lastGw).TotalSeconds -gt 60) {
-        $script:lastGw = Get-Date
-        Ensure-Gateway
+    # Gateway down (but the relay reachable): 'gateway ensure' with backoff until the health check confirms it.
+    Update-GatewayRecovery $now.gw
+    if ($now.gw -ne "ok" -and $now.relay -eq "ok" -and -not $script:gwEns -and (Get-Date) -ge $script:gwNext) {
+        Start-GatewayEnsure "gateway down"
     }
     # Tailscale down: start it and connect (login page if needed); right away, then at most once a minute.
     if ($script:AutoTs -and $now.ts -ne "ok" -and (Test-Path $TsFix) -and ((Get-Date) - $script:lastTsFix).TotalSeconds -ge 60) {
@@ -470,6 +556,7 @@ if ($script:AutoHotspot -and (Test-Path $HsPs)) {
 
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 1000
 $timer.add_Tick({
+    try { Watch-GatewayEnsure } catch {}
     $script:next--
     if ($script:next -le 0) { $script:next = 15; try { Tick } catch {} }
 })
