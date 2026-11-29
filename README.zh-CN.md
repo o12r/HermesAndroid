@@ -91,7 +91,7 @@ hermes gateway ensure   # 启动或修复网关（安装程序也会调用）
 | 7 | 通过一次 UAC 提示安装**虚拟显示器驱动**（SudoVDA），除非已经装好。见下方说明。 |
 | 8 | 配对手机：如果通过 USB 连接了手机就走 USB，否则打开一个带两个二维码的页面。 |
 
-参数：`-PairOnly`（只重新配对）、`-NoAdb`（始终显示二维码页面）、`-Profiles default,work` 或 `-AllProfiles`（不再提问）、`-Uninstall`（卸载）。
+参数：`-PairOnly`（只重新配对）、`-NoAdb`（始终显示二维码页面）、`-User N`（配对的安卓用户，默认 0）、`-Profiles default,work` 或 `-AllProfiles`（不再提问）、`-Uninstall`（卸载）。
 
 > **防火墙。** 安装程序会添加一条入站规则 *Hermes phone relay*（TCP 8643，仅限专用网络和域网络）。
 > 创建防火墙规则需要管理员权限。没有管理员权限时，安装程序会打印警告并跳过这一步。这样手机通过 Wi-Fi/局域网就连不上中继，

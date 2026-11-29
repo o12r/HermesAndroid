@@ -19,7 +19,7 @@ class SecureStore(ctx: Context) : Store {
     override fun setKeyCombos(v: List<String>) { prefs.edit().putString("keyCombos", v.joinToString("\n")).apply() }
 
     override var relayUrl: String
-        get() = prefs.getString("relayUrl", null) ?: hotfixRelay ?: DEFAULT_RELAY
+        get() = prefs.getString("relayUrl", null) ?: ""   // no built-in address: an empty list is a valid state
         set(v) = prefs.edit().putString("relayUrl", v.trim().trimEnd('/')).apply()
     /** "system" | "light" | "dark" | "black" */
     override var clock: String
@@ -94,21 +94,33 @@ class SecureStore(ctx: Context) : Store {
     /** Pinned sessions as "profile<TAB>session id" lines, in pin order. */
     override fun pinnedSessionKeys(): List<String> = prefs.getString("pinnedSess", "")!!.lines().filter { it.isNotBlank() }
     override fun setPinnedSessionKeys(keys: List<String>) { prefs.edit().putString("pinnedSess", keys.distinct().joinToString("\n")).apply() }
-    /** Relay URL pushed by the hotfix config (overrides the default, not a user-entered value). */
+    /** Relay URL from the hotfix config. Not used for the server list or as a fallback; nothing reads it now. */
     override var hotfixRelay: String?
         get() = prefs.getString("hotfixRelay", null)
         set(v) = prefs.edit().putString("hotfixRelay", v).apply()
     /** Optional LAN address of the PC relay, tried when the main (Tailscale) URL doesn't answer. */
     override var lanUrl: String
         get() = prefs.getString("lanUrl", "")!!
-        set(v) { val t = v.trim().trimEnd('/'); prefs.edit().putString("lanUrl", t).apply(); if (t.isNotBlank() && t !in servers) servers = servers + t }
+        set(v) { prefs.edit().putString("lanUrl", v.trim().trimEnd('/')).apply() }   // never adds to the server list
     override var servers: List<String>
         get() = prefs.getString("servers", null)?.split("\n")?.filter { it.isNotBlank() }
             ?: listOf(relayUrl, prefs.getString("lanUrl", "")!!).filter { it.isNotBlank() }.distinct()
         set(v) {
             val l = v.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }.distinct()
-            prefs.edit().putString("servers", l.joinToString("\n")).putString("relayUrl", l.firstOrNull() ?: DEFAULT_RELAY).putString("lanUrl", l.getOrNull(1) ?: "").apply()
+            prefs.edit().putString("servers", l.joinToString("\n")).putString("relayUrl", l.firstOrNull().orEmpty()).putString("lanUrl", l.getOrNull(1).orEmpty()).apply()
+            // a server that left the list takes its name with it
+            val notes = serverNotes(); if (notes.keys.any { it !in l }) setServerNotes(notes.filterKeys { it in l })
         }
+    /** Names per server address (JSON {address: name}); a blank name is not stored. */
+    override fun serverNotes(): Map<String, String> = runCatching {
+        val o = org.json.JSONObject(prefs.getString("serverNotes", "{}")!!)
+        o.keys().asSequence().associateWith { o.optString(it) }.filterValues { it.isNotBlank() }
+    }.getOrDefault(emptyMap())
+    override fun setServerNotes(v: Map<String, String>) {
+        val o = org.json.JSONObject()
+        v.forEach { (k, n) -> if (n.isNotBlank()) o.put(k, n.trim()) }
+        prefs.edit().putString("serverNotes", o.toString()).apply()
+    }
     /** The relay URL that answered last (not persisted). */
     @Volatile override var activeRelay: String? = null
     override fun relayBase(): String = activeRelay ?: relayUrl
@@ -198,7 +210,6 @@ class SecureStore(ctx: Context) : Store {
 
     companion object {
         const val ALIAS = "hermes_api_key"
-        const val DEFAULT_RELAY = "http://100.92.121.115:8643"
         val EFFORTS = Store.EFFORTS
         /** Fallback until the PC's profile list has been fetched once. */
         val PROFILES = listOf("default")

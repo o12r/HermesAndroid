@@ -208,7 +208,6 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     fun checkUpdates(manual: Boolean) = scope.launch {
         runCatching { updates.hotfix() }.getOrNull()?.let { h ->
             hotfix = h
-            if (h.relayUrl != store.hotfixRelay) store.hotfixRelay = h.relayUrl
         }
         if (!manual && !forceUpdate && System.currentTimeMillis() - store.lastUpdateCheck < 6 * 3600_000L) return@launch
         if (manual) updateStatus = s(Str.checking)

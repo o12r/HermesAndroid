@@ -4,6 +4,7 @@
     install.cmd               install / repair everything, then pair the phone
     install.cmd -PairOnly     only show the pairing page / pair a USB-connected phone again
     install.cmd -NoAdb        don't use adb even if a phone is connected (always show the QR page)
+    install.cmd -User 10      pair the app of Android user 10 (default 0; warns if the app is in other users too)
     install.cmd -Profiles default,work   install the skills only into these profiles (no questions asked)
     install.cmd -AllProfiles   install the skills into every profile (no questions asked)
     install.cmd -Uninstall    remove the relay, tasks, tray, both skills (from ALL profiles), the virtual display
@@ -26,7 +27,7 @@
        opens a page with two QR codes (download the app, then pair). Also copies the key to the clipboard.
   The key is never printed.
 #>
-param([switch]$Uninstall, [switch]$PairOnly, [switch]$NoAdb, [string]$Apk = "", [string[]]$Profiles = @(), [switch]$AllProfiles)
+param([switch]$Uninstall, [switch]$PairOnly, [switch]$NoAdb, [string]$Apk = "", [string[]]$Profiles = @(), [switch]$AllProfiles, [int]$User = 0)
 $ErrorActionPreference = "Stop"
 $Repo     = "o12r/HermesAndroid"
 $Here     = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -408,7 +409,12 @@ if ($dev) {
     $serial = $dev
     Ok "phone connected over adb ($serial)"
     if ($Apk -and (Test-Path $Apk) -and -not $PairOnly) { & $adbExe -s $serial install -r $Apk | Out-Null; Ok "app installed" }
-    $out = (& $adbExe -s $serial shell am start -a android.intent.action.VIEW -d "'$pair'" dev.oscar.hermes 2>&1 | Out-String)
+    # Android users: pair into user $User (default 0). Warn when the app is also installed for other users.
+    $usersOut = (& $adbExe -s $serial shell pm list users 2>$null | Out-String)
+    $userIds = @([regex]::Matches($usersOut, 'UserInfo\{(\d+):') | ForEach-Object { [int]$_.Groups[1].Value })
+    $others = @($userIds | Where-Object { $_ -ne $User } | Where-Object { (& $adbExe -s $serial shell pm list packages --user $_ dev.oscar.hermes 2>$null | Out-String) -match 'package:dev\.oscar\.hermes' })
+    if ($others.Count) { Warn "the app is also installed for Android user(s) $($others -join ', '); pairing user $User (use -User N to choose another)" }
+    $out = (& $adbExe -s $serial shell am start --user $User -a android.intent.action.VIEW -d "'$pair'" dev.oscar.hermes 2>&1 | Out-String)
     if ($out -match 'Error|unable to resolve') {
         Warn "the app on $serial couldn't open the pairing link (too old?). Re-run without -PairOnly to install the current app, or use -NoAdb for the QR page."
     } else { Ok "pairing sent: the app on the phone should now show its sessions" }

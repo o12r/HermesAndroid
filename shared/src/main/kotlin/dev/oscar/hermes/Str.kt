@@ -44,6 +44,7 @@ object Str {
     const val note_profiles = "note_profiles"
     const val note_thinking = "note_thinking"
     const val path_lan = "path_lan"
+    const val srv_none = "srv_none"
     const val path_other = "path_other"
     const val pc = "pc"
     const val pf_folder_changed = "pf_folder_changed"

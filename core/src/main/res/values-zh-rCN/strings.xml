@@ -447,7 +447,7 @@
     <string name="deleg_info_close">知道了</string>
     <string name="servers_title">服务器</string>
     <string name="servers_add">添加服务器</string>
-    <string name="servers_hint">应用会同时测试所有地址并使用最快的；速度相差 40 ms 以内时，列表中靠上的优先。长按一行并拖动可调整顺序。圆点：绿色=可连接，红色=不可达，灰色=未测试。在局域网内发现的地址会自动加入。地址需带端口，例如 http://192.168.1.20:8643。</string>
+    <string name="servers_hint">应用会同时测试所有地址并使用最快的；速度相差 40 ms 以内时，列表中靠上的优先。长按一行并拖动可调整顺序。圆点：绿色=可连接，红色=不可达，灰色=未测试。扫描发现的地址只会列出，点击添加并确认后才会加入。地址需带端口，例如 http://192.168.1.20:8643。</string>
     <string name="effort_short">思考强度</string>
     <string name="advdeleg_title">子代理高级路由</string>
     <string name="advdeleg_info">设置此配置文件的子代理在哪里运行。默认：使用常规委派模型。模型路由：子代理可以使用你在此定义的命名模型路由；未指定时使用默认路由。配置文件路由：子代理把任务交给你勾选的其他配置文件，每个描述告诉模型何时使用该配置文件。仅对新会话生效，正在运行的会话保持原有路由。</string>
@@ -587,4 +587,24 @@
     <string name="pwr_missing_head">本机无法读取：</string>
     <string name="pwr_chart_caption">最近 5 分钟，刻度 0 到 %1$d W</string>
     <string name="pwr_chart_wait">正在采集…</string>
+    <string name="srv_none">未设置服务器。请在下方添加，或扫描你的电脑。</string>
+    <string name="srv_scan">扫描网络</string>
+    <string name="srv_scanning">正在扫描网络…</string>
+    <string name="srv_found_title">网络上发现的电脑</string>
+    <string name="srv_found_hint">这些是扫描发现的。点击添加并确认之前，不会添加或切换任何服务器。</string>
+    <string name="srv_add">添加…</string>
+    <string name="srv_dismiss">忽略</string>
+    <string name="srv_confirm_title">添加这台电脑？</string>
+    <string name="srv_confirm_text">地址：%1$s</string>
+    <string name="srv_name_label">名称（例如 家里的电脑）</string>
+    <string name="srv_also_active">同时设为当前使用的服务器</string>
+    <string name="srv_confirm_add">添加</string>
+    <string name="srv_edit_name">编辑名称</string>
+    <string name="srv_edit_note">编辑名称</string>
+    <string name="srv_note_help">留空则删除名称。</string>
+    <string name="srv_save">保存</string>
+    <string name="srv_pair_title">与这台电脑配对？</string>
+    <string name="srv_pair_text">本手机已有另一台电脑或另一个密钥。新地址：%1$s</string>
+    <string name="srv_pair_add">添加为新服务器</string>
+    <string name="srv_pair_replace">替换（只使用这台电脑）</string>
 </resources>

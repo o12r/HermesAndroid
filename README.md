@@ -92,6 +92,7 @@ Flags (pass them to `install.cmd`, or to `install.ps1` directly):
 |---|---|
 | `-PairOnly` | Only pair (another phone, or a new QR code). |
 | `-NoAdb` | Don't use adb even if a phone is connected; always show the QR page. |
+| `-User N` | Android user to pair (default 0). The installer warns if the app is also installed for other users. |
 | `-Profiles a,b` / `-AllProfiles` | Choose skill profiles without asking. |
 | `-Uninstall` | Remove everything it installed (see Uninstall). |
 

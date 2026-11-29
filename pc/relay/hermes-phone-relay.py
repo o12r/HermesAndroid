@@ -7,7 +7,7 @@ process can mint (`hermes gateway attach`). This relay:
   * mints a fresh ticket for the requested profile and pipes frames both ways, unmodified.
 Run with the Hermes venv python. Never logs keys or tickets.
 """
-import asyncio, ctypes, hmac, json, logging, os, re, subprocess, sys, tempfile, threading, time
+import asyncio, ctypes, hmac, json, logging, os, re, socket, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import quote
@@ -2325,7 +2325,7 @@ async def bgtasks(req: web.Request):
 
 
 async def health(_req):
-    return web.json_response({"status": "ok", "relay": "hermes-phone-relay"})
+    return web.json_response({"status": "ok", "relay": "hermes-phone-relay", "host": socket.gethostname()})
 
 
 async def ws_handler(req: web.Request):

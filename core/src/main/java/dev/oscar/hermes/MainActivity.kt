@@ -116,8 +116,8 @@ class MainActivity : ComponentActivity() {
         if (u.scheme != "hermes" || u.host != "pair") return
         val url = u.getQueryParameter("url").orEmpty(); val key = u.getQueryParameter("key").orEmpty()
         if (url.isBlank() || key.isBlank()) return
-        vm.c.conn.saveSettings(listOf(url, u.getQueryParameter("lan").orEmpty()) + vm.c.store.servers, key)
-        android.widget.Toast.makeText(this, getString(R.string.paired), android.widget.Toast.LENGTH_LONG).show()
+        if (vm.c.conn.requestPair(url, u.getQueryParameter("lan").orEmpty(), key))   // else PairConfirm asks first
+            android.widget.Toast.makeText(this, getString(R.string.paired), android.widget.Toast.LENGTH_LONG).show()
         setIntent(android.content.Intent())   // don't re-apply on rotation
     }
 
@@ -144,7 +144,7 @@ class MainActivity : ComponentActivity() {
                 "black" -> trueBlack(dynamicDarkColorScheme(ctx))
                 else -> if (sysDark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
             }
-            MaterialTheme(colorScheme = scheme) { Surface(Modifier.fillMaxSize()) { App(vm) { recreate() } } }
+            MaterialTheme(colorScheme = scheme) { Surface(Modifier.fillMaxSize()) { App(vm) { recreate() }; PairConfirm(vm) } }
         }
     }
 }

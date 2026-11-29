@@ -110,6 +110,9 @@ class ApiClient(relayUrl: String, private val profile: String, private val key: 
 
     suspend fun health(): String = call(Request.Builder().url("$root/health").build()).optString("relay")
 
+    /** The relay's whole /health object: relay name, and the PC's computer name as "host" (newer relays). */
+    suspend fun healthInfo() = call(Request.Builder().url("$root/health").build())
+
     suspend fun sessions(): List<Session> {
         val a = call(req("/api/sessions", mapOf("limit" to "100", "order" to "recent")).build()).optJSONArray("sessions") ?: JSONArray()
         return (0 until a.length()).map { a.getJSONObject(it) }.map {

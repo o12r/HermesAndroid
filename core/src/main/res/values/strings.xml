@@ -447,7 +447,7 @@
     <string name="deleg_info_close">OK</string>
     <string name="servers_title">Servers</string>
     <string name="servers_add">Add server</string>
-    <string name="servers_hint">The app probes every address together and uses the fastest; when speeds are within 40 ms the one higher in the list wins. Long-press a row and drag to reorder. Dot: green = reachable, red = unreachable, grey = not tested. Addresses found on your LAN are added automatically. Include the port, e.g. http://192.168.1.20:8643.</string>
+    <string name="servers_hint">The app probes every address together and uses the fastest; when speeds are within 40 ms the one higher in the list wins. Long-press a row and drag to reorder. Dot: green = reachable, red = unreachable, grey = not tested. Addresses found by scanning are only listed; tap Add and confirm to save one. Include the port, e.g. http://192.168.1.20:8643.</string>
     <string name="effort_short">Thinking</string>
     <string name="advdeleg_title">Advanced sub-agent routing</string>
     <string name="advdeleg_info">Chooses where this profile\'s sub-agents run. Default: the normal delegation model. Model routes: sub-agents can use the named model routes you define here; the default route is used when none is named. Profile routes: sub-agents hand work to the other profiles you check, and each description tells the model when to use that profile. Applies to new sessions. Sessions already running keep their routing.</string>
@@ -587,4 +587,23 @@
     <string name="pwr_missing_head">Not readable on this PC:</string>
     <string name="pwr_chart_caption">Last 5 min, scale 0 to %1$d W</string>
     <string name="pwr_chart_wait">Collecting samples…</string>
+    <string name="srv_none">No server set. Add one below, or scan for your PC.</string>
+    <string name="srv_scan">Scan network</string>
+    <string name="srv_scanning">Scanning the network…</string>
+    <string name="srv_found_title">Found on your network</string>
+    <string name="srv_found_hint">These were found by scanning. Nothing is added or switched until you tap Add and confirm.</string>
+    <string name="srv_add">Add…</string>
+    <string name="srv_dismiss">Dismiss</string>
+    <string name="srv_confirm_title">Add this PC?</string>
+    <string name="srv_confirm_text">Address: %1$s</string>
+    <string name="srv_name_label">Name (for example Home PC)</string>
+    <string name="srv_also_active">Also use it as the active server</string>
+    <string name="srv_confirm_add">Add</string>
+    <string name="srv_edit_note">Edit name</string>
+    <string name="srv_note_help">Leave empty to remove the name.</string>
+    <string name="srv_save">Save</string>
+    <string name="srv_pair_title">Pair with this PC?</string>
+    <string name="srv_pair_text">This phone already has a different PC or key. New address: %1$s</string>
+    <string name="srv_pair_add">Add as new server</string>
+    <string name="srv_pair_replace">Replace (use only this PC)</string>
 </resources>

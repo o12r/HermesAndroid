@@ -54,6 +54,9 @@ interface Store {
     fun keyCombos(): List<String> = emptyList()
     fun setKeyCombos(v: List<String>) {}
     var hotfixRelay: String?
+    /** Optional name per server address ("Home PC"), keyed by the normalised address. Kept apart from [servers] so the list format stays. */
+    fun serverNotes(): Map<String, String> = emptyMap()
+    fun setServerNotes(v: Map<String, String>) {}
     var profileCache: List<Pair<String, String>>
     var profileOrder: List<String>
     fun snap(profile: String): String?

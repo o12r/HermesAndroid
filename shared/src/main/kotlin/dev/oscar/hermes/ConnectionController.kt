@@ -70,6 +70,7 @@ class ConnectionController(val hub: ChatController) {
     fun fail(e: Throwable) {
         hub.offline = (e as? ApiException)?.unreachable == true
         val m = e.message ?: e.toString()
+        if (store.servers.isEmpty()) { hub.error = s(Str.srv_none); return }   // no address to blame: say what to do
         // The gateway answers storage_unavailable when a session's stored creation receipt is missing (e.g. after an orphan reap).
         hub.error = if (m.contains("storage_unavailable")) s(Str.err_session_corrupt) + " (storage_unavailable)" else m
     }
@@ -79,13 +80,13 @@ class ConnectionController(val hub: ChatController) {
     fun localNet(): Pair<String, String?>? = platform.localNet()
     fun sameSubnet(a: String?, b: String?) = a != null && b != null && a.substringBeforeLast('.') == b.substringBeforeLast('.')
 
-    /** Race the Tailscale, LAN and gateway URLs and use the fastest that answers; remembers the winner. The LAN URL is learned automatically (from the relay, or by scanning the subnet). */
+    /** Race the user's saved servers and use the fastest that answers; remembers the winner. Only the saved list is tried: nothing discovered is used here. */
     suspend fun pickRelay(): Boolean {
         val key = store.apiKey ?: return false
         val me = wifiIp()
-        val gwUrl = localNet()?.second?.let { "http://$it:8643" }
-        val order = (store.servers + listOfNotNull(gwUrl)).filter { it.isNotBlank() }.distinct()
-        // Probe every candidate at once and take the fastest one that answers. The current relay keeps the job unless
+        val order = store.servers.filter { it.isNotBlank() }.distinct()
+        if (order.isEmpty()) { scanLan(key, me); return false }
+        // Probe every saved server at once and take the fastest one that answers. The current relay keeps the job unless
         // another path is clearly faster (>40 ms), so two similar paths don't make the connection flap.
         val ms: Map<String, Long> = coroutineScope {
             order.map { u -> async {
@@ -100,48 +101,103 @@ class ConnectionController(val hub: ChatController) {
             val u = order.first { ms[it] != null && ms[it]!! <= fastest.value + 40 }
             if (store.activeRelay != u) { store.activeRelay = u; gws.values.forEach { it.close() }; gws.clear(); hub.chats.forEach { it.liveId = null } }
             if (me != null) scope.launch { learnLan(u, key, me) }
-            if (u == gwUrl && u !in store.servers) store.servers = store.servers + u
             return true
         }
-        return scanLan(key, me)
+        scanLan(key, me)     // only lists candidates; the user confirms them in Settings
+        return false
     }
 
-    /** Connected through [via]: ask the PC for its LAN addresses and remember the one on our Wi-Fi subnet. */
+    /** Connected through [via]: ask the PC for its LAN addresses; the one on our Wi-Fi subnet is offered as a candidate, never added. */
     var lanLearnedFor: String? = null
     suspend fun learnLan(via: String, key: String, me: String) {
         if (lanLearnedFor == me) return
         val ip = runCatching { withTimeout(5000) { ApiClient(via, hub.profile, key).lanIps() } }.getOrNull()?.firstOrNull { sameSubnet(it, me) } ?: return
         lanLearnedFor = me
         val url = "http://$ip:8643"
-        if (url !in store.servers) { store.servers = store.servers + url; lanAutoSet = url }
+        if (url !in store.servers) probeRelay(url, key, 3000)?.let { offer(url, it.optString("host")) }
     }
-    var lanAutoSet by mutableStateOf<String?>(null)
 
-    /** Neither URL answers but we're on Wi-Fi: look for the relay on our /24 (once a minute at most) and save it as the LAN URL. */
+    /** The relay's /health object when [url] is a Hermes phone relay, else null. */
+    suspend fun probeRelay(url: String, key: String, ms: Long): JSONObject? =
+        runCatching { withTimeout(ms) { ApiClient(url, hub.profile, key).healthInfo() } }.getOrNull()?.takeIf { it.optString("relay") == "hermes-phone-relay" }
+
+    /** A relay found by scanning: its address and the PC's name (empty when the relay is too old to send one). */
+    data class Candidate(val url: String, val host: String)
+    /** Relays found by scanning, listed in Settings. Nothing here is saved until the user confirms it. */
+    var candidates by mutableStateOf<List<Candidate>>(emptyList())
+    var scanning by mutableStateOf(false)
+    private fun offer(url: String, host: String) {
+        if (url in store.servers || candidates.any { it.url == url }) return
+        candidates = candidates + Candidate(url, host.trim())
+    }
+    fun dismissCandidate(url: String) { candidates = candidates.filterNot { it.url == url } }
+
+    /** Neither saved server answers (or the list is empty) and we're on Wi-Fi: scan our /24 and the gateway for relays, at most once a minute. Lists candidates only. */
     var lastScan = 0L
-    suspend fun scanLan(key: String, me: String?): Boolean {
-        if (me == null || System.currentTimeMillis() - lastScan < 60_000) return false
+    suspend fun scanLan(key: String, me: String?) {
+        if (me == null || System.currentTimeMillis() - lastScan < 60_000) return
         lastScan = System.currentTimeMillis()
         val base = me.substringBeforeLast('.')
-        val found: String? = withContext(Dispatchers.IO) {
+        val ips = ((1..254).map { "$base.$it" } + listOfNotNull(localNet()?.second)).filter { it != me }.distinct()
+        val found: List<Pair<String, JSONObject>> = withContext(Dispatchers.IO) {
             val sem = Semaphore(48)
             coroutineScope {
-                val jobs = (1..254).map { "$base.$it" }.filter { it != me }.map { ip ->
-                    async {
-                        sem.withPermit {
-                            val name = runCatching { withTimeout(900) { ApiClient("http://$ip:8643", hub.profile, key).health() } }.getOrNull()
-                            if (name == "hermes-phone-relay") ip else null
-                        }
-                    }
-                }
-                jobs.awaitAll().filterNotNull().firstOrNull()
+                ips.map { ip -> async { sem.withPermit {
+                    val url = "http://$ip:8643"
+                    probeRelay(url, key, 900)?.let { url to it }
+                } } }.awaitAll().filterNotNull()
             }
-        } ?: return false
-        val url = "http://$found:8643"
-        if (url !in store.servers) store.servers = store.servers + url
-        lanAutoSet = url; store.activeRelay = url
-        gws.values.forEach { it.close() }; gws.clear(); hub.chats.forEach { it.liveId = null }
-        return true
+        }
+        found.forEach { (url, h) -> offer(url, h.optString("host")) }
+    }
+
+    /** Settings "Scan network": look again now, ignoring the one-minute limit. Lists candidates only. */
+    fun scanNow() = scope.launch {
+        val key = store.apiKey ?: run { hub.status = s(Str.err_set_key); return@launch }
+        lastScan = 0L; scanning = true
+        try { scanLan(key, wifiIp()) } finally { scanning = false }
+    }
+
+    fun normUrl(u: String) = u.trim().trimEnd('/')
+    /** Saves a name for a server; a blank name removes it. Keyed by the normalised address. */
+    fun setServerNote(url: String, note: String) {
+        val u = normUrl(url)
+        val n = store.serverNotes().toMutableMap()
+        if (note.isBlank()) n.remove(u) else n[u] = note.trim()
+        store.setServerNotes(n)
+    }
+
+    /** The user confirmed a candidate. "Also active" puts it first in the list and reconnects through it. */
+    fun confirmCandidate(url: String, name: String, makeActive: Boolean) {
+        val u = normUrl(url)
+        candidates = candidates.filterNot { it.url == u }
+        val others = store.servers.filter { it != u }
+        store.servers = if (makeActive) listOf(u) + others else others + u
+        setServerNote(u, name)
+        testConnections(store.servers)
+        if (makeActive) {
+            store.activeRelay = null; gws.values.forEach { it.close() }; gws.clear(); hub.chats.forEach { it.liveId = null }
+            reconnect()
+        }
+    }
+
+    /** A hermes://pair link waiting for the user, because this app already has another PC or key. */
+    data class PairRequest(val url: String, val lan: String, val key: String)
+    var pendingPair by mutableStateOf<PairRequest?>(null)
+
+    /** Applies a pair link at once when it is the first pairing or the same PC again; otherwise asks first. True = applied now. */
+    fun requestPair(url: String, lan: String, key: String): Boolean {
+        val u = normUrl(url); val l = normUrl(lan)
+        val sameKey = store.hasKey && store.apiKey == key
+        if (!store.hasKey || (sameKey && u in store.servers)) { saveSettings(listOf(u, l) + store.servers, key); return true }
+        pendingPair = PairRequest(u, l, key)
+        return false
+    }
+    /** The pair dialog's choice: [replace] makes this PC the only server; otherwise it goes in front of the saved ones. */
+    fun resolvePair(replace: Boolean) {
+        val p = pendingPair ?: return
+        pendingPair = null
+        saveSettings(listOf(p.url, p.lan) + (if (replace) emptyList() else store.servers), p.key)
     }
 
     /** Keep the relay connection up (also in the background): reconnect with backoff, then re-sync every open chat. */
@@ -199,6 +255,7 @@ class ConnectionController(val hub: ChatController) {
 
     suspend fun gatewayFor(prof: String): GatewayWs = gwLock.withLock {
         gws[prof]?.takeIf { it.open }?.let { return it }
+        if (store.servers.isEmpty()) throw ApiException(s(Str.srv_none))
         gws.remove(prof)?.close()
         hub.chats.filter { it.profile == prof }.forEach { it.liveId = null }
         lateinit var g: GatewayWs
