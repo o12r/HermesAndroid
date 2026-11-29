@@ -42,8 +42,11 @@ fun PcStatsBar(vm: ChatViewModel) {
     val last = vm.c.pcs.pcStats.lastOrNull()
     // Poll only while this composable is on screen (it is composed only when the PC page is visible).
     LaunchedEffect(Unit) {
+        var tick = 0
         while (true) {
             vm.c.pcs.fetchPcStats()?.let { vm.c.pcs.addPcStat(it) }
+            // power history every 5 s (the relay keeps 5 minutes); a failed fetch keeps the previous chart
+            if (tick++ % 5 == 0) vm.c.pcs.fetchPcPowerHistory()?.let { vm.c.pcs.pcPowerHistory = it }
             delay(1000)
         }
     }
@@ -62,6 +65,7 @@ fun PcStatsBar(vm: ChatViewModel) {
                 Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, stringResource(R.string.pc_stats_expand),
                     Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            PcPowerRow(last?.power, vm.c.pcs.pcPowerHistory)
             if (expanded) {
                 HorizontalDivider()
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

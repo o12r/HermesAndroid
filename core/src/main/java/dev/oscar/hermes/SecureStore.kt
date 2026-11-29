@@ -85,10 +85,6 @@ class SecureStore(ctx: Context) : Store {
     override var lastUpdateCheck: Long
         get() = prefs.getLong("lastUpdateCheck", 0)
         set(v) = prefs.edit().putLong("lastUpdateCheck", v).apply()
-    /** Update source: "auto" (PC first, fall back to GitHub) | "github" | "pc". */
-    override var updateSource: String
-        get() = prefs.getString("updateSource", "auto")!!.takeIf { it in UPDATE_SOURCES } ?: "auto"
-        set(v) = prefs.edit().putString("updateSource", if (v in UPDATE_SOURCES) v else "auto").apply()
     /** Optional feature modules the user left on (default) or off, so a switch needs no restart. */
     override fun featureEnabled(id: String): Boolean = prefs.getBoolean("feature." + id, true)
     override fun setFeatureEnabled(id: String, on: Boolean) { prefs.edit().putBoolean("feature." + id, on).apply() }
@@ -204,7 +200,6 @@ class SecureStore(ctx: Context) : Store {
         const val ALIAS = "hermes_api_key"
         const val DEFAULT_RELAY = "http://100.92.121.115:8643"
         val EFFORTS = Store.EFFORTS
-        val UPDATE_SOURCES = listOf("auto", "github", "pc")
         /** Fallback until the PC's profile list has been fetched once. */
         val PROFILES = listOf("default")
     }

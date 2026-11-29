@@ -20,7 +20,6 @@ interface Store {
     var fontScale: Float
     var lang: String
     var lastUpdateCheck: Long
-    var updateSource: String
     /** Phone push (ntfy): the PC relay publishes a generic alert to the topic while no phone is connected; the KeepAlive subscriber shows it. Off by default. */
     var pushEnabled: Boolean
         get() = false

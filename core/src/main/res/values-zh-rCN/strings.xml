@@ -89,7 +89,6 @@
     <string name="downloading">正在下载… %1$d%%</string>
     <string name="update_required">此版本已不再受支持，请更新。</string>
     <string name="update_failed">更新失败：%1$s</string>
-    <string name="source_pc">电脑</string>
     <string name="source_github">GitHub</string>
     <string name="connected_relay">已连接到 PC 中继</string>
     <string name="network_changed">网络已变化…</string>
@@ -272,8 +271,6 @@
     <string name="model_delegation">子代理（delegation）模型</string>
     <string name="model_auxiliary">辅助（auxiliary）模型</string>
     <string name="models_all_profiles">所有档案共用一套。保存到 PC，PC 确认后才在这里显示。</string>
-    <string name="update_source">更新来源</string>
-    <string name="update_source_auto">自动（电脑优先，失败回退 GitHub）</string>
     <string name="projects_count">%1$d 个项目</string>
     <string name="reorder_profiles">调整档案顺序</string>
     <string name="reorder_done">完成</string>
@@ -581,4 +578,13 @@
     <string name="rst_fail">重启失败，或电脑在 60 秒内没有响应。</string>
     <string name="rst_info_title">重启电脑端组件</string>
     <string name="rst_info_text">网关：重启电脑上的 Hermes 网关。中继：重启手机中继，连接会断开几秒。托盘：重启 Windows 托盘及其中继和虚拟显示辅助进程，网关保持运行。应用最多等待 60 秒，等中继重新响应。</string>
+    <string name="pwr_label">功耗</string>
+    <string name="pwr_estimate">估算</string>
+    <string name="pwr_na">不可用</string>
+    <string name="pwr_expand">显示功耗明细和曲线</string>
+    <string name="pwr_info_title">整机功耗（估算）</string>
+    <string name="pwr_info_text">这是估算值，不是墙上电表的读数。它只把 Windows 和显卡驱动已经提供的功耗来源相加：CPU 封装（RAPL 能量计数器）、CPU 报告时的内存（DRAM）、NVIDIA 显卡（nvidia-smi），以及存在时的平台功率计。读不到的部分直接不计入，不根据 CPU 占用率猜测。曲线显示最近 5 分钟。未列出的部分（硬盘、风扇、主板、屏幕、电源损耗等）不计入。</string>
+    <string name="pwr_missing_head">本机无法读取：</string>
+    <string name="pwr_chart_caption">最近 5 分钟，刻度 0 到 %1$d W</string>
+    <string name="pwr_chart_wait">正在采集…</string>
 </resources>

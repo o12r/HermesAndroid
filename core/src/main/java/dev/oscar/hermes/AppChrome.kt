@@ -93,7 +93,7 @@ fun UpdateDialog(vm: ChatViewModel) {
     val force = vm.c.forceUpdate
     var dismissed by remember(u?.versionCode) { mutableStateOf(false) }
     if ((u == null || dismissed) && !force) return
-    val src = when (u?.source) { "pc" -> stringResource(R.string.source_pc); "github" -> stringResource(R.string.source_github); else -> "" }
+    val src = stringResource(R.string.source_github)
     AlertDialog(onDismissRequest = { if (!force) dismissed = true },
         title = { Text(if (u != null) stringResource(R.string.update_available, u.versionName, u.versionCode) else stringResource(R.string.updates)) },
         text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -107,7 +107,7 @@ fun UpdateDialog(vm: ChatViewModel) {
         confirmButton = { if (u != null) Button(onClick = { vm.c.installUpdate() }, enabled = vm.c.updateProgress == null) { Text(stringResource(R.string.install)) }
             else TextButton(onClick = { vm.c.checkUpdates(manual = true) }) { Text(stringResource(R.string.check_updates)) } },
         dismissButton = {
-            if (vm.c.updateProgress != null) TextButton(onClick = { vm.c.cancelUpdate() }) { Text(stringResource(R.string.cancel_update)) }
+            if (vm.c.updateProgress != null) TextButton(onClick = { vm.c.cancelUpdate(); if (!force) dismissed = true }) { Text(stringResource(R.string.cancel_update)) }
             else if (!force) TextButton(onClick = { dismissed = true }) { Text(stringResource(R.string.later)) } })
 }
 

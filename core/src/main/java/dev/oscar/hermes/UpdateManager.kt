@@ -15,11 +15,10 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * In-app updates + hotfix config. Sources, in order:
- *  1. the PC relay: GET {relay}/app/hermes-android/latest.json, .../apk, .../hotfix.json (Bearer key)
- *  2. GitHub: releases/latest of [GITHUB_REPO] (asset *.apk, versionCode in the asset name) and hotfix.json on main.
+ * In-app updates + hotfix config, from GitHub only: releases/latest of [GITHUB_REPO] (asset *.apk, versionCode in
+ * the asset name) and hotfix.json on main.
  */
-class UpdateManager(private val ctx: Context, private val store: Store) : Updater {
+class UpdateManager(private val ctx: Context) : Updater {
     init { runCatching { cleanup() } }
     private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true).build()
@@ -28,34 +27,13 @@ class UpdateManager(private val ctx: Context, private val store: Store) : Update
         if (Build.VERSION.SDK_INT >= 28) it.longVersionCode.toInt() else @Suppress("DEPRECATION") it.versionCode }
     override val currentName: String = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
 
-    private fun relayReq(path: String): Request? {
-        val key = store.apiKey ?: return null
-        val base = store.relayBase().trimEnd('/')
-        if (!ApiClient.isTailscaleHost(java.net.URI(base).host ?: "") && base.startsWith("http:")) return null
-        return Request.Builder().url("$base/app/$APP_ID$path").header("Authorization", "Bearer $key").build()
-    }
-
     private fun getJson(r: Request): JSONObject? = runCatching {
         http.newCall(r).execute().use { if (it.isSuccessful) JSONObject(it.body!!.string()) else null }
     }.getOrNull()
 
-    /** Newest available build from the chosen [source] ("auto" | "github" | "pc"), or null if none is newer than this one. */
-    override suspend fun check(source: String): UpdateInfo? = withContext(Dispatchers.IO) {
-        val pc = relay()
-        when (source) {
-            "pc" -> pc?.takeIf { it.versionCode > currentCode }
-            "github" -> github()?.takeIf { it.versionCode > currentCode }
-            else -> {   // auto: PC first, fall back to GitHub when the PC has nothing newer
-                val gh = if (pc != null && pc.versionCode > currentCode) null else github()
-                listOfNotNull(pc, gh).filter { it.versionCode > currentCode }.maxByOrNull { it.versionCode }
-            }
-        }
-    }
-
-    /** The PC relay's newest build (null if unreachable). */
-    private fun relay(): UpdateInfo? = relayReq("/latest.json")?.let { getJson(it) }?.let {
-        UpdateInfo(it.getInt("version_code"), it.optString("version_name"), it.optString("notes"),
-            store.relayBase().trimEnd('/') + "/app/$APP_ID/apk", "pc")
+    /** Newest GitHub release build if it is newer than this one, or null. */
+    override suspend fun check(): UpdateInfo? = withContext(Dispatchers.IO) {
+        github()?.takeIf { it.versionCode > currentCode }
     }
 
     private fun github(): UpdateInfo? {
@@ -67,14 +45,13 @@ class UpdateManager(private val ctx: Context, private val store: Store) : Update
             val a = assets.getJSONObject(i); val name = a.optString("name")
             val code = Regex("""-(\d+)\.apk$""").find(name)?.groupValues?.get(1)?.toIntOrNull() ?: continue
             return UpdateInfo(code, o.optString("tag_name").removePrefix("v"), o.optString("body"),
-                a.getString("browser_download_url"), "github")
+                a.getString("browser_download_url"))
         }
         return null
     }
 
     override suspend fun hotfix(): Hotfix = withContext(Dispatchers.IO) {
-        val o = relayReq("/hotfix.json")?.let { getJson(it) }
-            ?: getJson(Request.Builder().url("https://raw.githubusercontent.com/$GITHUB_REPO/main/hotfix.json").build())
+        val o = getJson(Request.Builder().url("https://raw.githubusercontent.com/$GITHUB_REPO/main/hotfix.json").build())
         o?.let { runCatching { Hotfix.parse(it) }.getOrNull() } ?: Hotfix.NONE
     }
 
@@ -92,10 +69,7 @@ class UpdateManager(private val ctx: Context, private val store: Store) : Update
                 ?.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "hermes:update")?.apply { acquire() }
             try {
                 for (pass in 0..1) {
-                    // Re-resolve every request: the relay address may have switched (Tailscale <-> Wi-Fi).
-                    Downloader.fetch(http, file, req = {
-                        if (u.source == "pc") relayReq("/apk") ?: throw ApiException("PC relay not reachable") else Request.Builder().url(u.apkUrl).build()
-                    }, progress = progress)
+                    Downloader.fetch(http, file, req = { Request.Builder().url(u.apkUrl).build() }, progress = progress)
                     // A corrupt file (HTML error page, bad resume) makes the installer fail: verify, else download once from scratch.
                     if (apkOk(file, u)) break
                     file.delete(); File(file.path + ".parts").delete()
@@ -139,7 +113,6 @@ class UpdateManager(private val ctx: Context, private val store: Store) : Update
     }
 
     companion object {
-        const val APP_ID = "hermes-android"
         const val GITHUB_REPO = "o12r/HermesAndroid"
     }
 }

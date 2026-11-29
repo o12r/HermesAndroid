@@ -67,7 +67,7 @@ class AndroidPlatform(private val app: Application, private val store: Store) : 
     override fun keepAliveStart() { KeepAliveService.start(app) }
     override fun keepAliveStop() { KeepAliveService.stop(app) }
     override fun is24h() = android.text.format.DateFormat.is24HourFormat(app.applicationContext)
-    override val updater: Updater by lazy { UpdateManager(app, store) }
+    override val updater: Updater by lazy { UpdateManager(app) }
     override suspend fun fetchInbox(name: String, key: String, progress: (Int) -> Unit): String = Inbox.fetchToCache(app, store, name, key, progress).toString()
     override fun saveFromCache(uri: String, name: String): String =
         saveToDownloads(MediaCache.fileOf(app, uri) ?: throw ApiException("The file is no longer in the app cache"), name)

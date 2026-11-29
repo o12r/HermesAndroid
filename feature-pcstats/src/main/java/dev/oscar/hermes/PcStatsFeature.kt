@@ -28,7 +28,8 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import androidx.compose.runtime.Composable
 
-data class PcStat(val cpu: Double?, val mem: Double?, val gpu: Double?, val ts: Long, val gpus: List<Pair<String, Double>> = emptyList())
+data class PcStat(val cpu: Double?, val mem: Double?, val gpu: Double?, val ts: Long, val gpus: List<Pair<String, Double>> = emptyList(),
+                  val power: PcPower? = null)
 
 /** Optional feature: CPU/memory/GPU graphs of the PC, shown at the top of the PC page ("pc.top" slot). */
 class PcStatsFeature : UiFeature {
@@ -50,11 +51,25 @@ class PcStatsFeature : UiFeature {
                     if (!r.isSuccessful) return@use null
                     val j = JSONObject(r.body!!.string())
                     PcStat(j.optDoubleOrNull("cpu"), j.optDoubleOrNull("mem"), j.optDoubleOrNull("gpu"), j.optLong("ts", 0),
-                        j.optJSONArray("gpus")?.let { a -> List(a.length()) { a.getJSONObject(it).let { g -> g.optString("name") to g.optDouble("util", 0.0) } } } ?: emptyList())
+                        j.optJSONArray("gpus")?.let { a -> List(a.length()) { a.getJSONObject(it).let { g -> g.optString("name") to g.optDouble("util", 0.0) } } } ?: emptyList(),
+                        PcPower.fromJson(j.optJSONObject("power")))
                 }
         }.getOrNull()
     }
     fun addPcStat(s: PcStat) { pcStats = (pcStats + s).takeLast(300) }
+
+    /** Whole-PC power history, last 5 minutes (GET /pc/power/history); the stats bar refreshes it every few seconds. */
+    var pcPowerHistory by mutableStateOf<List<PcPowerPoint>>(emptyList())
+    suspend fun fetchPcPowerHistory(): List<PcPowerPoint>? = withContext(Dispatchers.IO) {
+        val key = store.apiKey ?: return@withContext null
+        runCatching {
+            hub.relayHttp.newCall(okhttp3.Request.Builder().url(store.relayBase().trimEnd('/') + "/pc/power/history")
+                .header("Authorization", "Bearer $key").build()).execute().use { r ->
+                    if (!r.isSuccessful) return@use null
+                    pcPowerHistoryFromJson(JSONArray(r.body!!.string()))
+                }
+        }.getOrNull()
+    }
 
     /** Phone-triggered PC restart. True when the relay accepted it and, for relay/tray (the relay goes down), it answers /health again within 60 s. */
     suspend fun restartPc(t: PcRestart.Target): Boolean = withContext(Dispatchers.IO) {

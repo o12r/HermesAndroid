@@ -2,8 +2,8 @@ package dev.oscar.hermes
 
 import org.json.JSONObject
 
-/** A downloadable build. `source` is "pc" or "github". */
-data class UpdateInfo(val versionCode: Int, val versionName: String, val notes: String, val apkUrl: String, val source: String)
+/** A downloadable build (a GitHub release APK). */
+data class UpdateInfo(val versionCode: Int, val versionName: String, val notes: String, val apkUrl: String)
 
 /** Server-side config fetched without reinstalling (hotfix). */
 data class Hotfix(
@@ -22,11 +22,11 @@ data class Hotfix(
     }
 }
 
-/** In-app update source (Android: UpdateManager; desktop: its own). */
+/** In-app updates from GitHub Releases (Android: UpdateManager; desktop: its own). */
 interface Updater {
     val currentCode: Int
     val currentName: String
-    suspend fun check(source: String = "auto"): UpdateInfo?
+    suspend fun check(): UpdateInfo?
     suspend fun hotfix(): Hotfix
     suspend fun install(u: UpdateInfo, progress: (Int) -> Unit)
     fun downloadedSize(): Long

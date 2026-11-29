@@ -184,8 +184,6 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
             "model" -> { ModelSettingsGroup(vm); DelegationSettingsGroup(vm); AdvancedDelegationGroup(vm) }
             "upd" -> {
             Text(stringResource(R.string.version, vm.c.updates.currentName, vm.c.updates.currentCode))
-            Text(stringResource(R.string.update_source), style = MaterialTheme.typography.titleSmall)
-            ChoiceRow(listOf("auto" to stringResource(R.string.update_source_auto), "github" to stringResource(R.string.source_github), "pc" to stringResource(R.string.source_pc)), vm.c.updateSource) { vm.c.chooseUpdateSource(it) }
             vm.c.update?.let { u -> Text(stringResource(R.string.update_available, u.versionName, u.versionCode), color = MaterialTheme.colorScheme.primary)
                 Button(onClick = { vm.c.installUpdate() }, enabled = vm.c.updateProgress == null) { Text(stringResource(R.string.install)) } }
             vm.c.updateProgress?.let { p -> LinearProgressIndicator(progress = { p / 100f }, modifier = Modifier.fillMaxWidth()); Text(stringResource(R.string.downloading, p))

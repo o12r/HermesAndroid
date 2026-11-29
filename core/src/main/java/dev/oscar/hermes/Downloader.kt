@@ -12,10 +12,15 @@ import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
-/** Blocking [execute] that aborts the socket as soon as the calling coroutine is cancelled (cancel button). */
-private suspend fun okhttp3.Call.executeCancellable(): okhttp3.Response {
-    val h = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { if (it != null) cancel() }
-    try { return execute() } finally { h?.dispose() }
+/**
+ * Runs the call and [block] on its response while the calling coroutine is alive. The cancel handler fires when
+ * cancellation *starts* (onCancelling): a Job's completion handler would only run after the blocked read has finished.
+ * The handler stays registered for the whole body, so cancel during the read also aborts the socket.
+ */
+@OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+private suspend fun <T> okhttp3.Call.executeCancellable(block: suspend (okhttp3.Response) -> T): T {
+    val h = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { if (it != null) cancel() }
+    try { return execute().use { block(it) } } finally { h?.dispose() }
 }
 
 /**
@@ -41,7 +46,12 @@ object Downloader {
             val step = (total + n - 1) / n
             ranges = (0 until n).map { i -> longArrayOf(i * step, minOf(total, (i + 1) * step) - 1, 0) }.filter { it[0] <= it[1] }
         }
-        fun save() = synchronized(meta) { meta.writeText("$total\n" + ranges.joinToString("\n") { "${it[0]} ${it[1]} ${it[2]}" }) }
+        // Write to a temp file and move it over: a kill mid-write must not leave a truncated resume state.
+        fun save() = synchronized(meta) {
+            val tmp = File(meta.path + ".tmp")
+            tmp.writeText("$total\n" + ranges.joinToString("\n") { "${it[0]} ${it[1]} ${it[2]}" })
+            java.nio.file.Files.move(tmp.toPath(), meta.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
         save()
         val done = AtomicLong(ranges.sumOf { it[2] })
         coroutineScope {
@@ -49,14 +59,19 @@ object Downloader {
                 async(kotlinx.coroutines.Dispatchers.IO) {
                     var attempt = 0
                     while (r[0] + r[2] <= r[1]) {
+                        coroutineContext.ensureActive()
                         try {
                             val from = r[0] + r[2]
-                            http.newCall(req().newBuilder().header("Range", "bytes=$from-${r[1]}").build()).executeCancellable().use { resp ->
+                            http.newCall(req().newBuilder().header("Range", "bytes=$from-${r[1]}").build()).executeCancellable { resp ->
                                 if (resp.code != 206) throw ApiException("Download failed (HTTP ${resp.code})")
                                 RandomAccessFile(dest, "rw").use { f ->
                                     f.seek(from)
                                     val src = resp.body!!.byteStream(); val buf = ByteArray(64 * 1024); var n = 0; var since = 0L
-                                    while (r[0] + r[2] <= r[1] && src.read(buf, 0, minOf(buf.size.toLong(), r[1] - r[0] - r[2] + 1).toInt()).also { n = it } > 0) {
+                                    while (r[0] + r[2] <= r[1]) {
+                                        coroutineContext.ensureActive()
+                                        n = src.read(buf, 0, minOf(buf.size.toLong(), r[1] - r[0] - r[2] + 1).toInt())
+                                        if (n <= 0) break
+                                        // Bytes are written before r[2] moves, so the saved state never claims bytes not on disk.
                                         f.write(buf, 0, n); r[2] += n
                                         progress((done.addAndGet(n.toLong()) * 100 / total).toInt())
                                         since += n; if (since >= 1L shl 20) { since = 0; save() }
@@ -64,6 +79,8 @@ object Downloader {
                                 }
                             }
                             save(); attempt = 0
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            save(); throw e
                         } catch (e: java.io.IOException) {
                             save(); coroutineContext.ensureActive()
                             if (++attempt > 8) throw ApiException("Download interrupted: ${e.message}")
@@ -88,12 +105,12 @@ object Downloader {
         var attempt = 0
         while (true) {
             try {
-                http.newCall(req()).executeCancellable().use { resp ->
+                http.newCall(req()).executeCancellable { resp ->
                     if (!resp.isSuccessful) throw ApiException("Download failed (HTTP ${resp.code})")
                     val body = resp.body!!; val len = body.contentLength()
                     dest.outputStream().use { out ->
                         val src = body.byteStream(); val buf = ByteArray(64 * 1024); var n: Int; var got = 0L
-                        while (src.read(buf).also { n = it } >= 0) { out.write(buf, 0, n); got += n; if (len > 0) progress((got * 100 / len).toInt()) }
+                        while (src.read(buf).also { n = it } >= 0) { coroutineContext.ensureActive(); out.write(buf, 0, n); got += n; if (len > 0) progress((got * 100 / len).toInt()) }
                     }
                 }
                 return

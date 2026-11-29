@@ -1670,10 +1670,174 @@ async def lan_info(req: web.Request):
 
 
 async def pc_stats(req: web.Request):
-    """GET /pc/stats -> {cpu, mem, gpu, ts} from the 1 s sampler cache (Bearer required)."""
+    """GET /pc/stats -> {cpu, mem, gpu, gpus, ts, power} from the 1 s sampler cache (Bearer required)."""
     if not _authed(req):
         return web.json_response({"error": "unauthorized"}, status=401)
-    return web.json_response(dict(STATS))
+    body = dict(STATS)
+    body["power"] = await _power_for_request()
+    return web.json_response(body)
+
+
+# ---- PC power estimate: "power" in GET /pc/stats + GET /pc/power/history (Bearer) ---------------------------------------
+# Watts = sum of the readable parts only (shown as an estimate on the phone). Never extrapolated from CPU load.
+# Sources, all shipped with Windows/drivers (no admin, no installs):
+#   CPU package: \Energy Meter(RAPL_Package*_PKG)\Power in mW. Cores/PP0 are subsets of PKG, so they are not added.
+#   DRAM:        \Energy Meter(RAPL_Package*_DRAM)\Power in mW, only when the CPU exposes it.
+#   GPU:         nvidia-smi power.draw (NVIDIA only). AMD/Intel have no watt counter here, so nothing is faked.
+#   Platform:    \Power Meter(*)\Power instances with a positive reading (0 = meter not present).
+#   Battery:     not sampled (discharge rate is WMI-only and only meaningful on battery).
+# Cost: one PDH query and one nvidia-smi call (4 s timeout, no shell) per tick. The thread ticks every POWER_INTERVAL s
+# and only while a client polled in the last POWER_IDLE_S s, so an idle relay does no power work.
+from collections import deque
+POWER_INTERVAL = 3.0
+POWER_IDLE_S = 60.0
+POWER_HISTORY_S = 300
+POWER_NOTE = "Estimate: sum of the readable parts only (CPU package, DRAM, NVIDIA GPU, platform meters). Not whole-system wall power."
+_POWER_LOCK = threading.Lock()
+_POWER_RING = deque(maxlen=int(POWER_HISTORY_S / POWER_INTERVAL))   # [{t (ms), watts}]
+_POWER = {"seen": 0.0, "ts": 0, "last": None}   # seen: last poll time; ts: last tick (ms); last: power object
+
+
+def _power_pdh(path):
+    """[(instance lower-case, value)] of an English PDH counter path; [] when the counter does not exist."""
+    pdh = ctypes.windll.pdh
+    PDH_FMT_DOUBLE = 0x00000200
+    PDH_MORE_DATA = 0x800007D2
+    query = ctypes.c_void_p()
+    counter = ctypes.c_void_p()
+    pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    pdh.PdhOpenQueryW.restype = ctypes.c_long
+    pdh.PdhAddEnglishCounterW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    pdh.PdhAddEnglishCounterW.restype = ctypes.c_long
+    pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+    pdh.PdhCollectQueryData.restype = ctypes.c_long
+    pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+    pdh.PdhCloseQuery.restype = ctypes.c_long
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+        return []
+    try:
+        if pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter)) != 0:
+            return []
+        pdh.PdhCollectQueryData(query)
+        time.sleep(0.5)   # Energy Meter (RAPL) counters are energy deltas: they need two samples before a value exists
+        pdh.PdhCollectQueryData(query)
+        size = ctypes.c_ulong(0)
+        count = ctypes.c_ulong(0)
+        r = pdh.PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), None)
+        if (r & 0xFFFFFFFF) != PDH_MORE_DATA or size.value == 0:
+            return []
+        buf = ctypes.create_string_buffer(size.value)
+        if pdh.PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), buf) != 0:
+            return []
+        out = []
+        step = ctypes.sizeof(_PDH_FMT_COUNTERVALUE_ITEM)
+        for i in range(count.value):
+            item = _PDH_FMT_COUNTERVALUE_ITEM.from_buffer(buf, i * step)
+            if item.FmtValue.CStatus != 0 or not item.szName:
+                continue
+            out.append((ctypes.wstring_at(item.szName).lower(), float(item.FmtValue.doubleValue)))
+        return out
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def _power_parts():
+    """([parts], [missing reasons]). A failing source only adds its reason; nothing is estimated."""
+    parts, missing = [], []
+    try:
+        rapl = _power_pdh("\\Energy Meter(*)\\Power")
+    except Exception:
+        rapl = []
+    pkg = [(n, v) for n, v in rapl if re.fullmatch(r"rapl_package\d+_pkg", n) and v > 0]
+    dram = [(n, v) for n, v in rapl if re.fullmatch(r"rapl_package\d+_dram", n) and v > 0]
+    if not pkg:
+        missing.append("CPU package: no Energy Meter RAPL PKG counter on this PC")
+    for n, v in pkg:
+        idx = re.search(r"\d+", n).group(0)
+        parts.append({"name": "CPU package" if len(pkg) == 1 else "CPU package " + idx,
+                      "watts": round(v / 1000.0, 1), "source": "Energy Meter RAPL PKG"})
+    if not dram:
+        missing.append("DRAM: no Energy Meter RAPL DRAM counter on this PC")
+    for n, v in dram:
+        idx = re.search(r"\d+", n).group(0)
+        parts.append({"name": "DRAM" if len(dram) == 1 else "DRAM " + idx,
+                      "watts": round(v / 1000.0, 1), "source": "Energy Meter RAPL DRAM"})
+    try:
+        meters = [(n, v) for n, v in _power_pdh("\\Power Meter(*)\\Power") if n != "_total" and v > 0]
+    except Exception:
+        meters = []
+    if not meters:
+        missing.append("platform power meter: no \\Power Meter reading above 0 on this PC")
+    for n, v in meters:
+        parts.append({"name": "Platform " + n, "watts": round(v / 1000.0, 1), "source": "Power Meter counter"})
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                           capture_output=True, timeout=4, creationflags=NO_WINDOW)
+        draws = []
+        if r.returncode == 0:
+            for line in r.stdout.decode("utf-8", "replace").splitlines():
+                if re.fullmatch(r"\s*\d+(\.\d+)?\s*", line):
+                    draws.append(float(line))
+        if draws:
+            for i, w in enumerate(draws):
+                parts.append({"name": "GPU" if len(draws) == 1 else "GPU %d" % i, "watts": round(w, 1),
+                              "source": "nvidia-smi power.draw"})
+        else:
+            missing.append("GPU: nvidia-smi gave no power.draw (NVIDIA only; AMD/Intel have no watt counter here)")
+    except (OSError, subprocess.SubprocessError):
+        missing.append("GPU: nvidia-smi not found (NVIDIA only; AMD/Intel have no watt counter here)")
+    missing.append("battery: not sampled (discharge rate needs WMI; only meaningful on battery)")
+    return parts, missing
+
+
+def _power_tick():
+    """Samples every source once, stores the power object and (when there is a total) one history point."""
+    with _POWER_LOCK:
+        now_ms = int(time.time() * 1000)
+        try:
+            parts, missing = _power_parts()
+        except Exception as e:
+            parts, missing = [], ["power sampling failed: " + type(e).__name__]
+        total = round(sum(p["watts"] for p in parts), 1) if parts else None
+        _POWER["ts"] = now_ms
+        _POWER["last"] = {"available": total is not None, "watts_total_estimate": total, "parts": parts,
+                          "sources_missing": missing,
+                          "note": POWER_NOTE if parts else "No power source is readable on this PC, so nothing is estimated."}
+        if total is not None:
+            _POWER_RING.append({"t": now_ms, "watts": total})
+
+
+def _power_loop():
+    """Background ticker: only while a client polled recently (POWER_IDLE_S), otherwise it just sleeps."""
+    while True:
+        try:
+            if time.time() - _POWER["seen"] < POWER_IDLE_S:
+                _power_tick()
+        except Exception:
+            pass
+        time.sleep(POWER_INTERVAL)
+
+
+async def _power_for_request():
+    """Marks the poll as activity and refreshes the cache first when it is older than two ticks (first poll, after idle)."""
+    _POWER["seen"] = time.time()
+    if _POWER["last"] is None or time.time() * 1000 - _POWER["ts"] > 2 * POWER_INTERVAL * 1000:
+        try:
+            await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(_IO_POOL, _power_tick), timeout=8)
+        except Exception:
+            pass
+    return dict(_POWER["last"] or {"available": False, "watts_total_estimate": None, "parts": [],
+                                   "sources_missing": ["power not sampled yet"], "note": POWER_NOTE})
+
+
+async def pc_power_history(req: web.Request):
+    """GET /pc/power/history -> [{t (ms), watts}] for the last POWER_HISTORY_S seconds (Bearer required)."""
+    if not _authed(req):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    await _power_for_request()
+    return web.json_response(list(_POWER_RING))
+
+
 
 
 
@@ -2837,6 +3001,7 @@ def main():
     from concurrent.futures import ThreadPoolExecutor
     _IO_POOL = ThreadPoolExecutor(max_workers=IO_THREADS, thread_name_prefix="relay-io")
     threading.Thread(target=_stats_loop, daemon=True).start()
+    threading.Thread(target=_power_loop, daemon=True).start()   # PC power estimate ticker (see _power_loop)
     app = web.Application(middlewares=[_track_clients])
     app.router.add_get("/health", health)
     app.router.add_get("/_clients", clients_get)
@@ -2869,6 +3034,7 @@ def main():
     app.router.add_route("*", "/config/delegation", config_delegation)
     app.router.add_route("*", "/config/delegation/advanced", config_delegation_advanced)
     app.router.add_get("/pc/stats", pc_stats)
+    app.router.add_get("/pc/power/history", pc_power_history)
     app.router.add_get("/lan", lan_info)
     app.router.add_post("/pc/restart/{what}", pc_restart)
     app.router.add_post("/bgtasks", bgtasks)
@@ -2916,6 +3082,7 @@ def main():
             app.router.add_post("/config/push", push_config)
             app.router.add_post("/config/push/test", push_test)
             app.router.add_get("/pc/stats", pc_stats)
+            app.router.add_get("/pc/power/history", pc_power_history)
             app.router.add_get("/lan", lan_info)
             app.router.add_post("/pc/restart/{what}", pc_restart)
             app.router.add_post("/bgtasks", bgtasks)

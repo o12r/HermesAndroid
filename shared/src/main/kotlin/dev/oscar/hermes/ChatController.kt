@@ -179,9 +179,6 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     }, scope) }
     fun s(key: String, vararg a: Any): String = platform.string(key, *a)
     var theme by mutableStateOf(store.theme)
-    /** Update source preference ("auto" | "github" | "pc"); auto = PC first, then GitHub. */
-    var updateSource by mutableStateOf(store.updateSource)
-    fun chooseUpdateSource(v: String) { store.updateSource = v; updateSource = store.updateSource }
     val updates: Updater get() = platform.updater
     var update by mutableStateOf<UpdateInfo?>(null)
     var updateStatus by mutableStateOf<String?>(null)
@@ -215,7 +212,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
         }
         if (!manual && !forceUpdate && System.currentTimeMillis() - store.lastUpdateCheck < 6 * 3600_000L) return@launch
         if (manual) updateStatus = s(Str.checking)
-        val u = runCatching { updates.check(updateSource) }.getOrElse { if (manual) updateStatus = s(Str.update_failed, it.message ?: "?"); return@launch }
+        val u = runCatching { updates.check() }.getOrElse { if (manual) updateStatus = s(Str.update_failed, it.message ?: "?"); return@launch }
         store.lastUpdateCheck = System.currentTimeMillis()
         update = u
         if (manual) updateStatus = if (u == null) s(Str.up_to_date) else null
@@ -227,7 +224,8 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
         val u = update ?: return
         installJob = scope.launch {
             updateProgress = 0; updateStatus = null
-            runCatching { updates.install(u) { p -> scope.launch(main) { updateProgress = p } } }
+            // The guard runs on main: a progress post queued before cancelUpdate() must not revive the bar.
+            runCatching { updates.install(u) { p -> scope.launch(main) { if (installJob?.isActive == true) updateProgress = p } } }
                 .onFailure { if (it !is kotlinx.coroutines.CancellationException) updateStatus = s(Str.update_failed, it.message ?: "?") }
             updateProgress = null; updateFileBytes = updates.downloadedSize()
         }

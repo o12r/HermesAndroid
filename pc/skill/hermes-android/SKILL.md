@@ -31,7 +31,7 @@ phone app ──HTTP/WS :8643 (Bearer API_SERVER_KEY)──> hermes-phone-relay.
 - `GET /health`: no auth. Returns `{"status":"ok","relay":"hermes-phone-relay"}`.
 - `GET /ws?profile=<p>`: desktop JSON-RPC WebSocket for that profile. The relay mints a ticket with `hermes -p <p> gateway attach --json`.
 - `/api/*?profile=<p>`: the gateway's native HTTP API (sessions list, messages, rename, delete).
-- `GET /app/<app-id>/{latest.json,apk,hotfix.json}`: in-app updates. The APK supports `Range`, so the app resumes broken downloads.
+- `GET /app/<app-id>/{latest.json,apk,hotfix.json}`: legacy in-app update files. The phone app no longer reads them (it updates from GitHub Releases only); the route stays for older builds that still use the PC source. The APK supports `Range`.
 - `POST /fs/stat|mkdir {"path": "<absolute>"}`: the app checks a new project's folder, and creates it after the user confirms.
 - Everything except `/health` needs `Authorization: Bearer <API_SERVER_KEY>`. A wrong key returns 401.
 - `GET|POST /config/models`: default models shared by every profile (see "Model defaults" below).
@@ -60,7 +60,7 @@ phone app ──HTTP/WS :8643 (Bearer API_SERVER_KEY)──> hermes-phone-relay.
   - `ApiClient.kt`: HTTP calls, plus history parsing into steps.
   - `MainActivity.kt`: the UI.
 - Every user-facing string goes in both `res/values/strings.xml` and `res/values-zh-rCN/strings.xml`.
-- Release: `python scripts/release.py --notes "..." [--github]` bumps `version.properties`, builds, and publishes to the PC update folder (and GitHub). Phones update from Settings → Check for updates.
+- Release: `python scripts/release.py --notes "..." [--github]` bumps `version.properties`, builds, and publishes to the PC update folder (and GitHub). Phones update from GitHub Releases only (Settings → Check for updates).
 - Hotfix without a release: edit `hotfix.json` (banner text, `min_version_code`, feature flags), then `python scripts/release.py --hotfix`.
 - Updates must be signed with the same key as the installed app: the debug keystore of the PC that built it.
 

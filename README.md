@@ -80,7 +80,7 @@ directly, so leave `API_SERVER_ENABLED` as it is unless you need that API for so
 | 1 | Finds the Hermes venv Python (`hermes-agent\venv`, or the newer `installs\…` layout). |
 | 2 | Reuses or generates `API_SERVER_KEY` and writes it to every profile's `.env`. |
 | 3 | Copies the relay to `%LOCALAPPDATA%\hermes\launchers\`, registers the `Hermes_PhoneRelay` scheduled task (logon, wake, every 5 min), starts it and checks `/health`. |
-| 4 | Puts the latest APK into the in-app update folder. |
+| 4 | Finds a local APK (`-Apk`, or the debug build) for adb install. The phone gets updates from GitHub, not from this PC. |
 | 5 | Installs the skills `hermes-android` and `hermes-agent-screen` into the profiles you choose (picker window, or console prompt). |
 | 6 | Installs the **tray** icon (green / yellow / red for relay, gateway and Tailscale). It runs as administrator through its own scheduled task. |
 | 7 | Installs the **virtual display driver** (SudoVDA) with one UAC prompt, unless already installed. See the note below. |
@@ -167,7 +167,7 @@ If the app says the PC is unreachable, see Troubleshooting.
   - Message bodies contain no chat or command text.
   - The relay sends only while no phone is connected (verify the 30-second grace period).
 - **Skills and plugins (Admin):** list, search, install, enable, disable and remove Hermes skills and plugins from the phone.
-- **PC files and PC stats:** browse and transfer files on the PC, and see PC resource stats.
+- **PC files and PC stats:** browse and transfer files on the PC, and see PC resource stats. Whole-PC power is shown as an estimate (readable CPU/DRAM/GPU counters only) with a 5-minute chart.
 - **Virtual display (optional):** the agent's own virtual screen, controlled from the phone (Settings → PC agent screen) or the tray.
   Needs the driver from Step 3. The `hermes-agent-screen` skill is installed alongside.
 - **Themes and language:** System / Light / Dark / True black; System / English / 中文; accents from Material You.
@@ -176,7 +176,7 @@ If the app says the PC is unreachable, see Troubleshooting.
 ## Updating
 
 - **Phone app:** checked at launch and resume (at most every 6 hours), or via **Settings → Check for updates**.
-  The app looks at the PC relay first, then at GitHub Releases (`o12r/HermesAndroid`). The first update asks once for "Install unknown apps".
+  The app checks GitHub Releases (`o12r/HermesAndroid`) only. The first update asks once for "Install unknown apps".
 - **PC bundle:** tray → **Check for updates** downloads the latest `HermesAndroid-PC-*.zip` and overwrites the launcher files and skills.
   It does **not** restart anything or change the firewall rule or the driver. Then tray → *Restart relay* (and restart the tray),
   or run `install.cmd` from the new bundle for a full update.

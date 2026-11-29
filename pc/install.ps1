@@ -15,7 +15,7 @@
        every profile's .env that lacks one (each touched .env is backed up to .env.bak-android first).
     3. Copies the phone relay to launchers\ and registers the "Hermes_PhoneRelay" scheduled task
        (at logon, on wake from sleep/hibernate, every 5 min). Starts the relay and checks /health.
-    4. Creates the in-app update folder and seeds it with the latest APK.
+    4. Finds a local APK (-Apk or the debug build) for adb install. The phone gets its updates from GitHub, not from this PC.
     5. Installs the skills "hermes-android" and "hermes-agent-screen" so the local Hermes can use, fix and improve
        this setup. For each skill you pick the profiles (all pre-selected: Enter = all, "1,3" or names = those,
        "none" = skip; Out-GridView when available). With -Profiles / -AllProfiles, or when there is no console
@@ -32,7 +32,6 @@ $Repo     = "o12r/HermesAndroid"
 $Here     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $HH       = Join-Path $env:LOCALAPPDATA "hermes"
 $Launch   = Join-Path $HH "launchers"
-$Updates  = Join-Path $Launch "app-updates\hermes-android"
 $PyLib    = Join-Path $Launch "pylib"
 $Py       = Join-Path $HH "hermes-agent\venv\Scripts\python.exe"
 $PyW      = Join-Path $HH "hermes-agent\venv\Scripts\pythonw.exe"
@@ -297,31 +296,16 @@ if (-not $PairOnly) {
         Ok "firewall: inbound TCP $Port allowed on Private/Domain networks (Tailscale works either way)"
     } catch { Warn "could not add a firewall rule for :$Port ($($_.Exception.Message)): allow it manually if the phone cannot connect" }
 
-    # ------------------------------------------------------------ 4. update folder + APK
+    # ------------------------------------------------------------ 4. local APK (no download)
+    # The installer never fetches the APK: the phone updates itself from GitHub Releases.
     Step "App package"
-    New-Item -ItemType Directory -Force $Updates | Out-Null
     if (-not $Apk) {
         $built = Join-Path (Split-Path $Here) "app\build\outputs\apk\debug\app-debug.apk"
         if (Test-Path $built) { $Apk = $built }
     }
     $script:ApkUrl = "https://github.com/$Repo/releases/latest"
-    try {
-        $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -TimeoutSec 20 -Headers @{ "User-Agent" = "hermes-android-installer" }
-        $asset = $rel.assets | Where-Object { $_.name -like "*.apk" } | Select-Object -First 1
-        if ($asset) {
-            $script:ApkUrl = $asset.browser_download_url
-            if (-not $Apk) { $Apk = Join-Path $env:TEMP $asset.name; Invoke-WebRequest $asset.browser_download_url -OutFile $Apk -UseBasicParsing; Ok "downloaded $($asset.name)" }
-        }
-    } catch { Warn "couldn't reach GitHub releases ($($_.Exception.Message))" }
-    if ($Apk -and (Test-Path $Apk)) {
-        if (-not (Test-Path (Join-Path $Updates "app.apk"))) {
-            Copy-Item $Apk (Join-Path $Updates "app.apk") -Force
-            $m = [regex]::Match((Split-Path $Apk -Leaf), '(\d+\.\d+\.\d+)-(\d+)')
-            if ($m.Success) { @{ version_code = [int]$m.Groups[2].Value; version_name = $m.Groups[1].Value; notes = "" } | ConvertTo-Json | Set-Content (Join-Path $Updates "latest.json") -Encoding utf8 }
-        }
-        Ok "APK ready: $(Split-Path $Apk -Leaf)"
-    } else { Warn "no APK found; the phone can download it from $script:ApkUrl" }
-    if (Test-Path (Join-Path (Split-Path $Here) "hotfix.json")) { Copy-Item (Join-Path (Split-Path $Here) "hotfix.json") $Updates -Force }
+    if ($Apk -and (Test-Path $Apk)) { Ok "APK for adb: $(Split-Path $Apk -Leaf)" }
+    else { Warn "no local APK; the pairing page links to $script:ApkUrl" }
 
     # ------------------------------------------------------------ 5. skill for the local Hermes
     Step "Hermes skill"
