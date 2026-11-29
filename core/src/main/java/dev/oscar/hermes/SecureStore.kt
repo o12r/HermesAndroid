@@ -165,6 +165,18 @@ class SecureStore(ctx: Context) : Store {
     /** Reply notifications with an inline Reply box (default on); off = the plain "replied" alert. */
     override fun replyNotifyOn(): Boolean = prefs.getBoolean("replyNotify", true)
     override fun setReplyNotifyOn(on: Boolean) { prefs.edit().putBoolean("replyNotify", on).apply() }
+    /** Phone push (ntfy) settings; the KeepAlive subscriber reads these. */
+    override var pushEnabled: Boolean
+        get() = prefs.getBoolean("pushEnabled", false)
+        set(v) = prefs.edit().putBoolean("pushEnabled", v).apply()
+    override var pushUrl: String
+        get() = prefs.getString("pushUrl", null)?.takeIf { it.isNotBlank() } ?: "https://ntfy.sh"
+        set(v) = prefs.edit().putString("pushUrl", v.trim().trimEnd('/')).apply()
+    override var pushTopic: String
+        get() = prefs.getString("pushTopic", "")!!
+        set(v) = prefs.edit().putString("pushTopic", v.trim()).apply()
+    override fun pushKindOn(kind: String): Boolean = prefs.getBoolean("pushKind.$kind", true)
+    override fun setPushKindOn(kind: String, on: Boolean) { prefs.edit().putBoolean("pushKind.$kind", on).apply() }
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

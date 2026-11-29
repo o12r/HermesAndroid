@@ -37,12 +37,13 @@ import androidx.compose.ui.unit.dp
 val settingsGroupTitles: Map<String, Int> = mapOf(
     "conn" to R.string.connection, "look" to R.string.appearance, "chat" to R.string.ctx_title,
     "model" to R.string.default_models, "screens" to R.string.vdisplay, "modules" to R.string.modules,
-    "upd" to R.string.updates, "about" to R.string.about, "assets" to R.string.assets)
+    "upd" to R.string.updates, "about" to R.string.about, "assets" to R.string.assets, "push" to R.string.pushui_title)
 
 private val settingsGroupIcons: Map<String, ImageVector> = mapOf(
     "conn" to Icons.Default.Link, "look" to Icons.Default.Palette, "chat" to Icons.Default.DataUsage,
     "model" to Icons.Default.Memory, "screens" to Icons.Default.Monitor, "modules" to Icons.Default.Extension,
-    "upd" to Icons.Default.SystemUpdate, "about" to Icons.Default.Info, "assets" to Icons.Default.AttachFile)
+    "upd" to Icons.Default.SystemUpdate, "about" to Icons.Default.Info, "assets" to Icons.Default.AttachFile,
+    "push" to Icons.Default.Notifications)
 
 /** Core Settings groups that can be pinned; "screens" and "admin" come from their feature modules. */
 private val corePinIds = listOf("conn", "look", "chat", "model", "modules", "upd", "about", "assets")

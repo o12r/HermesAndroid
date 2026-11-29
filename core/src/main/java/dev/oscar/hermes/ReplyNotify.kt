@@ -48,6 +48,7 @@ object ReplyNotify {
         }
         if (timeoutMs > 0) b.setTimeoutAfter(timeoutMs)
         runCatching { ctx.getSystemService(NotificationManager::class.java).notify(id, b.build()) }
+        Notify.lastAlertAt = System.currentTimeMillis()
         Notify.track("$session|reply", id)
     }
 

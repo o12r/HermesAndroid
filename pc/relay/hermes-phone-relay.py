@@ -1677,6 +1677,97 @@ async def pc_stats(req: web.Request):
 
 
 
+# ---- PC restart from the phone: POST /pc/restart/{gateway,relay,tray} (Bearer, no body) ---------------------------
+# The answer {"ok": true} goes back first. A detached PowerShell helper (argument list, -EncodedCommand, no shell) then
+# does what the tray's own menu does: gateway = `hermes gateway stop --all -y` + `gateway ensure`; relay = wait until the
+# port is free, then start the relay with the tray's pythonw command; tray = stop the tray and its children like the
+# tray's "Restart tray" item, then start the HermesAndroidTray task (the vbs when there is no task). For a relay restart
+# this process exits 1 s after answering; its helper is already running and starts the new relay once the port is free.
+# RELAY_RESTART_DRY_RUN=1 (tests) only builds the command line and starts nothing.
+RESTART_DRY_RUN = os.environ.get("RELAY_RESTART_DRY_RUN") == "1"
+RESTART_COOLDOWN = 15.0      # a second request for the same target within this many seconds gets 409
+_RESTART_LAST: dict = {}
+_PS_EXE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP = 0x00000008, 0x00000200
+
+_PS_GATEWAY = r"""
+Start-Sleep -Seconds 2
+$hermes = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+& $hermes gateway stop --all -y 2>$null | Out-Null
+Start-Sleep -Milliseconds 800
+Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*gateway run*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Milliseconds 500
+Start-Process $hermes -ArgumentList 'gateway', 'ensure' -WindowStyle Hidden | Out-Null
+"""
+
+_PS_RELAY = r"""
+Start-Sleep -Seconds 2
+$deadline = (Get-Date).AddSeconds(40)
+while ((Get-NetTCPConnection -LocalPort __PORT__ -State Listen -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+Start-Sleep -Milliseconds 500
+if (Get-NetTCPConnection -LocalPort __PORT__ -State Listen -ErrorAction SilentlyContinue) { exit 0 }
+$launch = Join-Path $env:LOCALAPPDATA 'hermes\launchers'
+$pyw = Join-Path $env:LOCALAPPDATA 'hermes\hermes-agent\venv\Scripts\pythonw.exe'
+Start-Process $pyw -ArgumentList '-I', ('"' + (Join-Path $launch 'hermes-phone-relay.py') + '"') -WorkingDirectory $launch -WindowStyle Hidden | Out-Null
+"""
+
+_PS_TRAY = r"""
+Start-Sleep -Seconds 2
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*hermes-tray.ps1*' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='hermes.exe'" | Where-Object { ($_.CommandLine -like '*hermes-phone-relay.py*' -or $_.CommandLine -like '*gateway tickets*') -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" | Where-Object { $_.CommandLine -like '*hermes-vdisplay.py*_daemon*' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-NetTCPConnection -LocalPort __PORT__ -State Listen -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+Start-Sleep -Seconds 1
+if (Get-ScheduledTask -TaskName HermesAndroidTray -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName HermesAndroidTray } else { Start-Process wscript.exe -ArgumentList '//B', '//Nologo', ('"' + (Join-Path $env:LOCALAPPDATA 'hermes\launchers\hermes-tray.vbs') + '"') -WindowStyle Hidden | Out-Null }
+"""
+
+_RESTART_SCRIPTS = {"gateway": _PS_GATEWAY,
+                    "relay": _PS_RELAY.replace("__PORT__", str(PORT)),
+                    "tray": _PS_TRAY.replace("__PORT__", str(PORT))}
+
+
+def _restart_spawn(script: str) -> list:
+    """Starts [script] as a detached, windowless PowerShell (argument list). Returns the argv; dry run starts nothing."""
+    import base64
+    argv = [_PS_EXE, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+            "-EncodedCommand", base64.b64encode(script.encode("utf-16-le")).decode("ascii")]
+    if not RESTART_DRY_RUN:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | NO_WINDOW)
+    return argv
+
+
+def _relay_exit():
+    """Ends this relay process (1 s after its answer went out; the restart helper relaunches it)."""
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+async def pc_restart(req: web.Request):
+    """POST /pc/restart/{what}, what = gateway | relay | tray: Bearer required, no body. Answers first, then acts."""
+    if not _authed(req):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    what = req.match_info.get("what", "")
+    if what not in _RESTART_SCRIPTS:
+        return web.json_response({"ok": False, "error": "unknown target"}, status=404)
+    now = time.monotonic()
+    if now - _RESTART_LAST.get(what, -1e9) < RESTART_COOLDOWN:
+        return web.json_response({"ok": False, "error": "already restarting"}, status=409)
+    _RESTART_LAST[what] = now
+    try:
+        _restart_spawn(_RESTART_SCRIPTS[what])
+    except OSError as e:
+        log.warning("restart %s: helper not started: %s", what, e)
+        return web.json_response({"ok": False, "error": "helper not started"}, status=500)
+    log.info("phone restart requested: %s", what)
+    if what == "relay" and not RESTART_DRY_RUN:
+        asyncio.get_running_loop().call_later(1.0, _relay_exit)
+    return web.json_response({"ok": True, "restart": what})
+
+
 async def _watchdog(app):
     """After hibernate/resume the Tailscale socket can go dead while the process lives on.
     Probe our own /health every 60 s; after 3 straight failures exit, so the scheduled
@@ -2080,7 +2171,7 @@ async def ws_handler(req: web.Request):
     profile = req.query.get("profile", "default")
     if not profile_ok(profile):
         return web.json_response({"error": "unknown profile"}, status=404)
-    global _WS_COUNT
+    global _WS_COUNT, _LAST_PHONE_AT
     if _WS_COUNT >= MAX_WS:
         return web.json_response({"error": "too many connections"}, status=503, headers={"Retry-After": "5"})
     _WS_COUNT += 1
@@ -2131,6 +2222,7 @@ async def ws_handler(req: web.Request):
             log.info("phone disconnected profile=%s", profile)
         return phone
     finally:
+        _LAST_PHONE_AT = time.time()
         _WS_COUNT -= 1
 
 
@@ -2194,6 +2286,552 @@ async def clients_get(req):
     return web.json_response({"clients": out})
 
 
+# ---------------------------------------------------------------- push notifications (ntfy, open source)
+# The relay keeps one gateway socket (like a phone would) and, while no phone is connected, publishes a short
+# generic message to an ntfy topic (ntfy.sh or self-hosted). The phone's KeepAlive subscriber shows it even when
+# the app process is dead. Bodies are generic on purpose: no chat or command text goes to the ntfy server.
+PUSH_FILE = HERMES_HOME / "launchers" / "push.json"
+PUSH_EVENTS = ("reply", "approval", "cron", "subagent")
+PUSH_DEFAULT = {"ntfy_url": "https://ntfy.sh", "ntfy_topic": "", "events": {k: True for k in PUSH_EVENTS}}
+PUSH_PHONE_QUIET = 30      # seconds after the last phone socket closed before pushes may start
+PUSH_TOPIC_RE = re.compile(r"[-_A-Za-z0-9]{1,64}")
+_PUSH_LOCK = threading.Lock()
+_PUSH_SEEN = {}            # dedupe key -> time first seen
+_PUSH_TASK = None
+_LAST_PHONE_AT = 0.0       # time the last phone socket closed (0 = never)
+
+
+def _push_load() -> dict:
+    cfg = json.loads(json.dumps(PUSH_DEFAULT))
+    try:
+        d = json.loads(PUSH_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            cfg["ntfy_url"] = str(d.get("ntfy_url") or cfg["ntfy_url"])
+            cfg["ntfy_topic"] = str(d.get("ntfy_topic") or "")
+            ev = d.get("events") if isinstance(d.get("events"), dict) else {}
+            for k in PUSH_EVENTS:
+                cfg["events"][k] = bool(ev.get(k, True))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def _push_save(cfg: dict):
+    with _PUSH_LOCK:
+        PUSH_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PUSH_FILE.with_name(PUSH_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        os.replace(tmp, PUSH_FILE)
+
+
+def _push_valid_url(u: str) -> bool:
+    from urllib.parse import urlparse
+    p = urlparse(u)
+    return p.scheme in ("http", "https") and bool(p.netloc) and not p.query and not p.fragment
+
+
+def _push_state(cfg: dict) -> dict:
+    return {"ntfy_url": cfg["ntfy_url"], "ntfy_topic": cfg["ntfy_topic"], "events": dict(cfg["events"])}
+
+
+def _push_title_header(title: str) -> str:
+    """ntfy Title header: ASCII as-is, anything else as an RFC 2047 base64 encoded-word (ntfy decodes it)."""
+    if title.isascii():
+        return title[:200]
+    import base64
+    return "=?UTF-8?B?" + base64.b64encode(title.encode("utf-8")).decode("ascii") + "?="
+
+
+def _push_send(cfg: dict, title: str, body: str, priority: str = "default", kind: str = "") -> int:
+    """POST one message to the ntfy topic; returns the HTTP status or raises. Never logs the URL or topic.
+    Tags carry the event kind (hermes,reply / hermes,approval / hermes,cron / hermes,subagent) so the phone can route it."""
+    import urllib.request
+    tags = "hermes" + ("," + kind if kind in PUSH_EVENTS else "")
+    if not PUSH_TOPIC_RE.fullmatch(cfg.get("ntfy_topic") or ""):
+        raise ValueError("ntfy topic missing or invalid")
+    if not _push_valid_url(cfg.get("ntfy_url") or ""):
+        raise ValueError("ntfy url invalid")
+    url = cfg["ntfy_url"].rstrip("/") + "/" + cfg["ntfy_topic"]
+    req = urllib.request.Request(url, data=body.encode("utf-8")[:2000], method="POST", headers={
+        "Title": _push_title_header(title), "Priority": priority, "Tags": tags})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return r.status
+
+
+def _push_event(typ: str, sid: str, p: dict):
+    """Gateway event -> (kind, title, body, ntfy priority, dedupe key), or None when it is not a push event."""
+    key = typ + "|" + sid + "|" + __import__("hashlib").sha1(json.dumps(p, sort_keys=True, default=str).encode()).hexdigest()
+    if typ == "message.complete" and str(p.get("outcome") or "") in ("", "completed"):
+        return "reply", "Reply finished", "Open Hermes to read it.", "default", key
+    if typ in ("approval.request", "clarify.request"):
+        return "approval", "Hermes needs your answer", "Open Hermes to respond.", "high", key
+    if typ == "subagent.complete":
+        failed = str(p.get("status") or p.get("outcome") or "").lower() in ("failed", "error", "errored")
+        return "subagent", ("Sub-agent failed" if failed else "Sub-agent finished"), "Open Hermes for details.", ("high" if failed else "default"), key
+    if typ == "background.complete":   # UNVERIFIED mapping: treated as a scheduled/background job finishing
+        return "cron", "Background job finished", "Open Hermes for details.", "default", key
+    return None
+
+
+async def _push_handle(raw: str):
+    try:
+        f = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(f, dict) or f.get("method") != "event":
+        return
+    prm = f.get("params") if isinstance(f.get("params"), dict) else {}
+    ev = _push_event(str(prm.get("type") or ""), str(prm.get("session_id") or ""),
+                     prm.get("payload") if isinstance(prm.get("payload"), dict) else {})
+    if ev is None:
+        return
+    kind, title, body, prio, key = ev
+    cfg = _push_load()
+    if not cfg["ntfy_topic"] or not cfg["events"].get(kind, True):
+        return
+    if _WS_COUNT > 0 or time.time() - _LAST_PHONE_AT < PUSH_PHONE_QUIET:   # a phone is connected or only just left
+        return
+    now = time.time()
+    for k in [k for k, t in _PUSH_SEEN.items() if now - t > 3600]:
+        del _PUSH_SEEN[k]
+    if key in _PUSH_SEEN:
+        return
+    _PUSH_SEEN[key] = now
+    try:
+        st = await asyncio.get_running_loop().run_in_executor(None, _push_send, cfg, title, body, prio, kind)
+        log.info("push sent kind=%s status=%s", kind, st)
+    except Exception as e:
+        log.info("push failed kind=%s: %s", kind, type(e).__name__)
+
+
+async def _push_watch():
+    """One long-lived gateway socket for the default profile; reconnects with backoff. Never dies on errors."""
+    from aiohttp import ClientSession, WSMsgType
+    backoff = 5
+    while True:
+        try:
+            a = await attach("default")
+            async with ClientSession() as s:
+                async with s.ws_connect(a["url"], protocols=a["protocols"], max_msg_size=0, heartbeat=25) as up:
+                    backoff = 5
+                    log.info("push watcher attached")
+                    async for m in up:
+                        if m.type == WSMsgType.TEXT:
+                            await _push_handle(m.data)
+                        elif m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                            break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.info("push watcher: %s", type(e).__name__)
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 60)
+
+
+async def _push_start(_app=None):
+    global _PUSH_TASK
+    _PUSH_TASK = asyncio.get_running_loop().create_task(_push_watch())
+
+
+async def push_config(req: web.Request):
+    """GET /config/push -> settings; POST {ntfy_url?, ntfy_topic?, events?: {kind: bool}} -> saved settings."""
+    if not _authed(req):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if req.method == "POST":
+        try:
+            body = await req.json()
+        except ValueError:
+            return web.json_response({"error": "bad request"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "bad request"}, status=400)
+        cfg = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _push_load)
+        if "ntfy_url" in body:
+            u = str(body["ntfy_url"] or "").strip().rstrip("/")
+            if not _push_valid_url(u):
+                return web.json_response({"error": "bad ntfy_url"}, status=400)
+            cfg["ntfy_url"] = u
+        if "ntfy_topic" in body:
+            t = str(body["ntfy_topic"] or "").strip()
+            if t and not PUSH_TOPIC_RE.fullmatch(t):
+                return web.json_response({"error": "bad ntfy_topic (letters, digits, - and _, max 64)"}, status=400)
+            cfg["ntfy_topic"] = t
+        ev = body.get("events") if isinstance(body.get("events"), dict) else {}
+        for k, v in ev.items():
+            if k in PUSH_EVENTS:
+                cfg["events"][k] = bool(v)
+        try:
+            await asyncio.get_running_loop().run_in_executor(_IO_POOL, _push_save, cfg)
+        except OSError as e:
+            log.warning("push settings write failed: %s", type(e).__name__)
+            return web.json_response({"error": "write failed"}, status=500)
+    return web.json_response(_push_state(await asyncio.get_running_loop().run_in_executor(_IO_POOL, _push_load)))
+
+
+async def push_test(req: web.Request):
+    """POST /config/push/test -> sends one test message to the configured topic now (ignores quiet rules)."""
+    if not _authed(req):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    cfg = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _push_load)
+    try:
+        st = await asyncio.get_running_loop().run_in_executor(None, _push_send, cfg, "Hermes test", "Push notifications are working.", "default")
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e) or type(e).__name__}, status=502)
+    return web.json_response({"ok": True, "status": st})
+
+
+# ---- admin: skills & plugins management ----------------------------------------------------------------------------
+# Routes: GET /admin/skills/{list,detail,file,search}, POST /admin/skills/{install,uninstall,update},
+# GET /admin/plugins/{list,detail,search}, POST /admin/plugins/{install,enable,remove}. Reads use the CLI's --json
+# output, the dashboard API, or local files under the profile home. Writes run `hermes` with an argument list
+# (never shell=True), stdin closed so a prompt cannot hang, a hard timeout, and capped output. Every identifier is
+# checked against an allowlist before it reaches argv; "--" ends option parsing before free-text queries.
+_ADM_OUT_MAX = 256 * 1024
+_ADM_BODY_MAX = 4096
+_ADM_TIMEOUT_READ = 60
+_ADM_TIMEOUT_WRITE = 120
+_ADM_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+_ADM_SKILL_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./:@-]{0,199}")
+_ADM_PLUGIN_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}"
+                               r"|[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}"
+                               r"|https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}(\.git)?")
+_ADM_QUERY_RE = re.compile(r"[^\x00-\x1f\x7f]{1,120}")
+_ADM_PATH_MAX = 300
+_ADM_SOURCES = {"all", "official", "skills-sh", "well-known", "github", "clawhub", "lobehub", "browse-sh",
+                "nvidia", "openai", "anthropic", "huggingface", "voltagent", "gstack", "minimax"}
+
+
+def _adm_deny(req):
+    return None if _authed(req) else web.json_response({"error": "unauthorized"}, status=401)
+
+
+async def _adm_body(req):
+    if req.content_length is None or req.content_length > _ADM_BODY_MAX:
+        return None
+    try:
+        body = json.loads((await req.read()).decode("utf-8") or "null")
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _adm_profile_home(profile):
+    return HERMES_HOME if profile == "default" else HERMES_HOME / "profiles" / profile
+
+
+def _adm_profiles_all():
+    names = ["default"]
+    root = HERMES_HOME / "profiles"
+    if root.is_dir():
+        names += sorted(d.name for d in root.iterdir() if d.is_dir() and profile_ok(d.name))
+    return names
+
+
+def _adm_profile_arg(req):
+    p = req.query.get("profile", "default")
+    return p if profile_ok(p) else None
+
+
+async def _adm_cli(profile, args, timeout):
+    argv = [HERMES] + ([] if profile == "default" else ["-p", profile]) + [str(a) for a in args]
+    try:
+        proc = await asyncio.create_subprocess_exec(*argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                    stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+    except OSError as e:
+        return {"ok": False, "error": f"cannot start hermes: {e}"}
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {"ok": False, "error": f"timed out after {timeout}s"}
+    return {"ok": proc.returncode == 0, "code": proc.returncode,
+            "output": out[:_ADM_OUT_MAX].decode("utf-8", "replace"),
+            "stderr": err[-2000:].decode("utf-8", "replace")}
+
+
+def _adm_parse_json(res):
+    if not res.get("ok"):
+        return None, res.get("error") or res.get("stderr") or f"exit {res.get('code')}"
+    try:
+        return json.loads(res["output"]), None
+    except ValueError:
+        return None, "unparseable CLI output"
+
+
+async def _adm_dash(method, tail, profile):
+    tok = _dash_token()
+    if not await _dash_ensure(tok):
+        return 503, {"error": "dashboard unavailable"}
+    qs = "?profile=" + quote(profile, safe="")
+    try:
+        async with _http().request(method, f"http://127.0.0.1:{DASH_PORT}/api/{tail}{qs}",
+                                   headers={"X-Hermes-Session-Token": tok},
+                                   timeout=__import__("aiohttp").ClientTimeout(total=30)) as r:
+            return r.status, json.loads((await r.read()).decode("utf-8") or "null")
+    except Exception as e:
+        return 502, {"error": f"dashboard unavailable: {e}"}
+
+
+def _adm_find_skill_dir(profile, name):
+    roots = (_adm_profile_home(profile) / "skills", HERMES_HOME / "hermes-agent" / "skills",
+             HERMES_HOME / "hermes-agent" / "optional-skills")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            if "SKILL.md" in files and os.path.basename(dirpath) == name:
+                return Path(dirpath)
+    return None
+
+
+def _adm_find_plugin_dir(profile, name):
+    for root in (_adm_profile_home(profile) / "plugins", HERMES_HOME / "hermes-agent" / "plugins"):
+        d = root / name
+        if (d / "plugin.yaml").is_file():
+            return d
+    return None
+
+
+def _adm_safe_join(base, rel):
+    if not rel or len(rel) > _ADM_PATH_MAX or rel.startswith(("/", "\\")) or ":" in rel or "\x00" in rel:
+        return None
+    try:
+        p = (base / rel).resolve()
+        p.relative_to(base.resolve())
+    except (ValueError, OSError):
+        return None
+    return p if p.is_file() else None
+
+
+def _adm_list_files(base, limit=400):
+    out = []
+    for dirpath, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules", ".git")]  # tests/ kept: files are listed
+        for f in files:
+            out.append(Path(dirpath, f).relative_to(base).as_posix())
+            if len(out) >= limit:
+                return sorted(out)
+    return sorted(out)
+
+
+def _adm_read_text(path, cap):
+    data = path.read_bytes()[:cap]
+    return data.decode("utf-8", "replace")
+
+
+async def adm_skills_list(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p = _adm_profile_arg(req)
+    if p is None:
+        return web.json_response({"error": "unknown profile"}, status=400)
+    status, data = await _adm_dash("GET", "skills", p)
+    return web.json_response(data, status=status)
+
+
+async def adm_skills_detail(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p, name = _adm_profile_arg(req), req.query.get("name", "")
+    if p is None or not _ADM_NAME_RE.fullmatch(name):
+        return web.json_response({"error": "bad request"}, status=400)
+    sdir = _adm_find_skill_dir(p, name)
+    if sdir is None:
+        return web.json_response({"error": "skill not found"}, status=404)
+    files = _adm_list_files(sdir)
+    return web.json_response({"name": name, "markdown": _adm_read_text(sdir / "SKILL.md", 256 * 1024),
+                              "files": files, "path": sdir.as_posix()})
+
+
+async def adm_skills_file(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p, name, rel = _adm_profile_arg(req), req.query.get("name", ""), req.query.get("path", "")
+    if p is None or not _ADM_NAME_RE.fullmatch(name):
+        return web.json_response({"error": "bad request"}, status=400)
+    sdir = _adm_find_skill_dir(p, name)
+    f = _adm_safe_join(sdir, rel) if sdir else None
+    if f is None:
+        return web.json_response({"error": "file not found"}, status=404)
+    return web.json_response({"path": rel, "content": _adm_read_text(f, 256 * 1024)})
+
+
+async def adm_skills_search(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p, q = _adm_profile_arg(req), req.query.get("q", "")
+    src = req.query.get("source", "all")
+    try:
+        lim = min(50, max(1, int(req.query.get("limit", "20"))))
+    except ValueError:
+        lim = 20
+    if p is None or not _ADM_QUERY_RE.fullmatch(q) or src not in _ADM_SOURCES:
+        return web.json_response({"error": "bad request"}, status=400)
+    res = await _adm_cli(p, ["skills", "search", "--source", src, "--limit", lim, "--json", "--", q], _ADM_TIMEOUT_READ)
+    data, err = _adm_parse_json(res)
+    if err:
+        return web.json_response({"error": err}, status=502)
+    return web.json_response({"results": data})
+
+
+def _adm_targets(body):
+    profs = body.get("profiles")
+    if profs == "all":
+        return _adm_profiles_all()
+    if not isinstance(profs, list) or not profs or len(profs) > 64:
+        return None
+    if not all(isinstance(x, str) and profile_ok(x) for x in profs):
+        return None
+    return profs
+
+
+async def _adm_write_each(profiles, args):
+    results = {}
+    for p in profiles:
+        res = await _adm_cli(p, args, _ADM_TIMEOUT_WRITE)
+        results[p] = {"ok": res.get("ok", False), "error": res.get("error") or (res.get("stderr") or "")[-500:],
+                      "output": res.get("output", "")[-2000:]}
+    return web.json_response({"results": results})
+
+
+async def adm_skills_install(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    profs = _adm_targets(body) if body else None
+    ident = body.get("identifier") if body else None
+    if profs is None or not isinstance(ident, str) or not _ADM_SKILL_ID_RE.fullmatch(ident):
+        return web.json_response({"error": "bad request"}, status=400)
+    return await _adm_write_each(profs, ["skills", "install", ident, "--yes"])
+
+
+async def adm_skills_uninstall(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    profs = _adm_targets(body) if body else None
+    name = body.get("name") if body else None
+    if profs is None or not isinstance(name, str) or not _ADM_NAME_RE.fullmatch(name):
+        return web.json_response({"error": "bad request"}, status=400)
+    return await _adm_write_each(profs, ["skills", "uninstall", name, "--yes"])
+
+
+async def adm_skills_update(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    profs = _adm_targets(body) if body else None
+    name = body.get("name") if body else None
+    if profs is None or (name is not None and (not isinstance(name, str) or not _ADM_NAME_RE.fullmatch(name))):
+        return web.json_response({"error": "bad request"}, status=400)
+    return await _adm_write_each(profs, ["skills", "update"] + ([name] if name else []))
+
+
+async def adm_plugins_list(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p = _adm_profile_arg(req)
+    if p is None:
+        return web.json_response({"error": "unknown profile"}, status=400)
+    data, err = _adm_parse_json(await _adm_cli(p, ["plugins", "list", "--json"], _ADM_TIMEOUT_READ))
+    if err:
+        return web.json_response({"error": err}, status=502)
+    return web.json_response({"plugins": data})
+
+
+_ADM_REGISTER_RE = re.compile(r"\b(?:ctx\.)?(register_[a-z_]+)\(")
+
+
+async def adm_plugins_detail(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p, name = _adm_profile_arg(req), req.query.get("name", "")
+    if p is None or not _ADM_NAME_RE.fullmatch(name):
+        return web.json_response({"error": "bad request"}, status=400)
+    pdir = _adm_find_plugin_dir(p, name)
+    if pdir is None:
+        return web.json_response({"error": "plugin not found"}, status=404)
+    regs = []
+    for rel in _adm_list_files(pdir):
+        if not rel.endswith(".py") or rel.startswith("tests/") or "/tests/" in rel:
+            continue
+        text = _adm_read_text(pdir / rel, 256 * 1024)
+        for m in sorted(set(_ADM_REGISTER_RE.findall(text))):
+            regs.append({"kind": m, "file": rel})
+    readme = pdir / "README.md"
+    return web.json_response({
+        "name": name, "manifest": _adm_read_text(pdir / "plugin.yaml", 16 * 1024),
+        "readme": _adm_read_text(readme, 128 * 1024) if readme.is_file() else "",
+        "registers": regs, "files": _adm_list_files(pdir), "path": pdir.as_posix(),
+        "dashboard": (pdir / "dashboard" / "manifest.json").is_file()})
+
+
+async def adm_plugins_search(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    p, q = _adm_profile_arg(req), req.query.get("q", "")
+    if p is None or not _ADM_QUERY_RE.fullmatch(q):
+        return web.json_response({"error": "bad request"}, status=400)
+    data, err = _adm_parse_json(await _adm_cli(p, ["plugins", "search", "--json", "--", q], _ADM_TIMEOUT_READ))
+    if err:
+        return web.json_response({"error": err}, status=502)
+    return web.json_response({"results": data})
+
+
+async def adm_plugins_install(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    profs = _adm_targets(body) if body else None
+    ident = body.get("identifier") if body else None
+    enable = body.get("enable", True) if body else None
+    if profs is None or not isinstance(ident, str) or not _ADM_PLUGIN_ID_RE.fullmatch(ident) or not isinstance(enable, bool):
+        return web.json_response({"error": "bad request"}, status=400)
+    # --no-deps: the phone never triggers a pip install; the response says so and the user can run it on the PC.
+    args = ["plugins", "install", ident, "--no-deps", "--enable" if enable else "--no-enable"]
+    return await _adm_write_each(profs, args)
+
+
+async def adm_plugins_enable(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    profs = _adm_targets(body) if body else None
+    name, enabled = (body.get("name"), body.get("enabled")) if body else (None, None)
+    if profs is None or not isinstance(name, str) or not _ADM_NAME_RE.fullmatch(name) or not isinstance(enabled, bool):
+        return web.json_response({"error": "bad request"}, status=400)
+    args = (["plugins", "enable", name, "--no-allow-tool-override"] if enabled else ["plugins", "disable", name])
+    return await _adm_write_each(profs, args)
+
+
+async def adm_plugins_remove(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    profs = _adm_targets(body) if body else None
+    name = body.get("name") if body else None
+    if profs is None or not isinstance(name, str) or not _ADM_NAME_RE.fullmatch(name):
+        return web.json_response({"error": "bad request"}, status=400)
+    return await _adm_write_each(profs, ["plugins", "remove", name])
+
+
+def _admin_routes(app):
+    app.router.add_get("/admin/skills/list", adm_skills_list)
+    app.router.add_get("/admin/skills/detail", adm_skills_detail)
+    app.router.add_get("/admin/skills/file", adm_skills_file)
+    app.router.add_get("/admin/skills/search", adm_skills_search)
+    app.router.add_post("/admin/skills/install", adm_skills_install)
+    app.router.add_post("/admin/skills/uninstall", adm_skills_uninstall)
+    app.router.add_post("/admin/skills/update", adm_skills_update)
+    app.router.add_get("/admin/plugins/list", adm_plugins_list)
+    app.router.add_get("/admin/plugins/detail", adm_plugins_detail)
+    app.router.add_get("/admin/plugins/search", adm_plugins_search)
+    app.router.add_post("/admin/plugins/install", adm_plugins_install)
+    app.router.add_post("/admin/plugins/enable", adm_plugins_enable)
+    app.router.add_post("/admin/plugins/remove", adm_plugins_remove)
+
+
+
 def main():
     global _IO_POOL
     from concurrent.futures import ThreadPoolExecutor
@@ -2225,14 +2863,20 @@ def main():
     app.router.add_route("*", "/upload/{id}", upload_chunk)
     app.router.add_route("*", "/config/context", config_context)
     app.router.add_route("*", "/config/models", config_models)
+    app.router.add_get("/config/push", push_config)
+    app.router.add_post("/config/push", push_config)
+    app.router.add_post("/config/push/test", push_test)
     app.router.add_route("*", "/config/delegation", config_delegation)
     app.router.add_route("*", "/config/delegation/advanced", config_delegation_advanced)
     app.router.add_get("/pc/stats", pc_stats)
     app.router.add_get("/lan", lan_info)
+    app.router.add_post("/pc/restart/{what}", pc_restart)
     app.router.add_post("/bgtasks", bgtasks)
     app.router.add_get("/dash/{tail:.*}", dash_proxy)
     app.router.add_put("/dash/{tail:.*}", dash_write)
+    _admin_routes(app)
     app.on_startup.append(_watchdog)
+    app.on_startup.append(_push_start)
     import time
     while True:  # the Tailscale IP can be unbindable for a while (boot, resume from sleep): retry
         try:
@@ -2268,12 +2912,18 @@ def main():
             app.router.add_route("*", "/upload/{id}", upload_chunk)
             app.router.add_route("*", "/config/context", config_context)
             app.router.add_route("*", "/config/models", config_models)
+            app.router.add_get("/config/push", push_config)
+            app.router.add_post("/config/push", push_config)
+            app.router.add_post("/config/push/test", push_test)
             app.router.add_get("/pc/stats", pc_stats)
             app.router.add_get("/lan", lan_info)
+            app.router.add_post("/pc/restart/{what}", pc_restart)
             app.router.add_post("/bgtasks", bgtasks)
             app.router.add_get("/dash/{tail:.*}", dash_proxy)
             app.router.add_put("/dash/{tail:.*}", dash_write)
+            _admin_routes(app)
             app.on_startup.append(_watchdog)
+            app.on_startup.append(_push_start)
 
 
 if __name__ == "__main__":

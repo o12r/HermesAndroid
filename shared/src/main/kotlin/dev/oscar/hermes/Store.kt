@@ -21,6 +21,21 @@ interface Store {
     var lang: String
     var lastUpdateCheck: Long
     var updateSource: String
+    /** Phone push (ntfy): the PC relay publishes a generic alert to the topic while no phone is connected; the KeepAlive subscriber shows it. Off by default. */
+    var pushEnabled: Boolean
+        get() = false
+        set(v) {}
+    /** ntfy server base URL. */
+    var pushUrl: String
+        get() = "https://ntfy.sh"
+        set(v) {}
+    /** ntfy topic (letters, digits, - and _). Blank = none. */
+    var pushTopic: String
+        get() = ""
+        set(v) {}
+    /** Per-event push switch; kind is one of Store.PUSH_KINDS. On by default. */
+    fun pushKindOn(kind: String): Boolean = true
+    fun setPushKindOn(kind: String, on: Boolean) {}
     /** Runtime switch of an optional feature module (Settings → modules); on unless the user turned it off. */
     fun featureEnabled(id: String): Boolean = true
     fun setFeatureEnabled(id: String, on: Boolean) {}
@@ -70,5 +85,7 @@ interface Store {
     fun markInboxSeen(key: String)
     companion object {
         val EFFORTS = listOf("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+        /** Event kinds with their own push switch (reply done, approval/clarify, cron done, sub-agent done/failed). */
+        val PUSH_KINDS = listOf("reply", "approval", "cron", "subagent")
     }
 }

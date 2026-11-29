@@ -105,6 +105,7 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
                 @Composable fun Group(id: String, icon: androidx.compose.ui.graphics.vector.ImageVector, summary: String, badge: Boolean = false) =
                     SettingsGroupCard(vm, id, titles[id]!!, icon, summary, badge) { if (id == "screens") vm.c.openPage("pc") else if (id == "assets") vm.c.openPage("assets") else sub = id }
                 Group("conn", Icons.Default.Link, (vm.c.store.activeRelay ?: vm.c.store.relayUrl))
+                Group("push", Icons.Default.Notifications, if (vm.c.store.pushEnabled) stringResource(R.string.pushui_on) else stringResource(R.string.pushui_off))
                 Group("look", Icons.Default.Palette, stringResource(R.string.appearance_summary))
                 LaunchedEffect(Unit) { if (vm.c.store.hasKey) { vm.c.proj.loadCtxSettings(); vm.c.proj.loadModelSettings() } }
                 Group("chat", Icons.Default.DataUsage, vm.c.proj.ctxSettings?.let { c -> listOfNotNull(c.optString("compression_model").takeIf { it.isNotBlank() && it != "null" },
@@ -177,6 +178,7 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
                 "zh" to stringResource(R.string.lang_zh)), vm.c.store.lang) { if (it != vm.c.store.lang) { vm.c.store.lang = it; recreate() } }
 
             }
+            "push" -> PushSettingsGroup(vm)
             "modules" -> FeatureModules(vm)
             "chat" -> ContextSettingsGroup(vm)
             "model" -> { ModelSettingsGroup(vm); DelegationSettingsGroup(vm); AdvancedDelegationGroup(vm) }

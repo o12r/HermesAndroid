@@ -131,13 +131,6 @@ fun ScreensScreen(vm: ChatViewModel) {
                     if (vm.c.scr.vdAgent) TextButton(onClick = { vm.c.scr.vdisplay("off") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_close)) }
                     else Text(stringResource(R.string.vd_none), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
                 }
-                // 2) monitor power
-                PcCard(stringResource(R.string.vd_power_title),
-                    stringResource(R.string.vd_dim_hint) + "\n\n" + stringResource(if (vm.c.scr.vdScreenOffAvailable) R.string.vd_screen_off_hint else R.string.vd_screen_off_need_driver)) {
-                    if (vm.c.scr.vdScreenOff) OutlinedButton(onClick = { vm.c.scr.vdisplay("screen-on") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_wake_all)) }
-                    if (vm.c.scr.vdDimmed) FilledTonalButton(onClick = { vm.c.scr.vdisplay("undim") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_undim)) }
-                    else OutlinedButton(onClick = { vm.c.scr.vdisplay("dim") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_dim)) }
-                }
                 // 3) key chords
                 var newCombo by rememberSaveable { mutableStateOf("") }
                 PcCard(stringResource(R.string.pc_keys_title), stringResource(R.string.pc_keys_hint)) {}
@@ -164,6 +157,15 @@ fun ScreensScreen(vm: ChatViewModel) {
             item { Text(stringResource(R.string.screens_pc), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
             items(pc, key = { "pc:" + it.name }) { sc -> Column { ScreenRow(screenLabel(sc), sc, sc.on, screenActions(vm, sc)) { toggle(sc) }
                 if (sc.name in open) ScreenInline(vm, sc) { open = open - sc.name } } }
+            if (vm.c.scr.vdMode != null) item {
+                // monitor power (screen off = power only), under the PC screens list
+                PcCard(stringResource(R.string.vd_power_title),
+                    stringResource(R.string.vd_dim_hint) + "\n\n" + stringResource(if (vm.c.scr.vdScreenOffAvailable) R.string.vd_screen_off_hint else R.string.vd_screen_off_need_driver)) {
+                    if (vm.c.scr.vdScreenOff) OutlinedButton(onClick = { vm.c.scr.vdisplay("screen-on") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_wake_all)) }
+                    if (vm.c.scr.vdDimmed) FilledTonalButton(onClick = { vm.c.scr.vdisplay("undim") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_undim)) }
+                    else OutlinedButton(onClick = { vm.c.scr.vdisplay("dim") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_dim)) }
+                }
+            }
             item { Spacer(Modifier.height(8.dp)); Text(stringResource(R.string.screens_agent), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
             if (agents.isEmpty()) item { Text(stringResource(R.string.screens_no_agent), style = MaterialTheme.typography.bodySmall) }
             agents.groupBy { it.profile ?: "default" }.toSortedMap().forEach { (prof, byProf) ->

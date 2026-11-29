@@ -369,6 +369,93 @@ class ProjectController(val hub: ChatController) {
         } catch (e: Exception) { advError = e.message ?: e.javaClass.simpleName } finally { advBusy = false }
     }
 
+    /** Phone push (ntfy) settings on the PC relay: GET/POST /config/push and POST /config/push/test. The phone store is the source; the relay gets a copy. */
+    var pushCfg by mutableStateOf<JSONObject?>(null)
+    var pushBusy by mutableStateOf(false)
+    var pushError by mutableStateOf<String?>(null)
+    /** HTTP status the ntfy server answered to the last test push. */
+    var pushTestResult by mutableStateOf<Int?>(null)
+    private val pushMutex = Mutex()
+
+    /** What the relay should hold. The topic is sent blank while push is off, because the relay sends nothing without a topic. */
+    fun pushBody(): JSONObject {
+        val ev = JSONObject()
+        Store.PUSH_KINDS.forEach { ev.put(it, store.pushKindOn(it)) }
+        return JSONObject().put("ntfy_url", store.pushUrl)
+            .put("ntfy_topic", if (store.pushEnabled) store.pushTopic else "")
+            .put("events", ev)
+    }
+
+    private fun pushDiffers(cur: JSONObject, want: JSONObject): Boolean {
+        if (cur.optString("ntfy_url") != want.optString("ntfy_url") || cur.optString("ntfy_topic") != want.optString("ntfy_topic")) return true
+        val ce = cur.optJSONObject("events"); val we = want.optJSONObject("events")
+        return Store.PUSH_KINDS.any { (ce?.optBoolean(it, true) ?: true) != (we?.optBoolean(it, true) ?: true) }
+    }
+
+    private fun pushHttp(path: String, body: JSONObject?): JSONObject {
+        val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
+        val b = okhttp3.Request.Builder().url(store.relayBase().trimEnd('/') + path).header("Authorization", "Bearer $key")
+        if (body != null) b.post(body.toString().toRequestBody("application/json".toMediaType()))
+        return hub.relayHttp.newCall(b.build()).execute().use { r ->
+            val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
+            if (!r.isSuccessful) throw ApiException(j.optString("error").ifBlank { "HTTP ${r.code}" })
+            j
+        }
+    }
+
+    /** Reads the relay's push settings. While this phone has no topic yet it adopts the relay's; otherwise it writes the phone's settings when they differ. */
+    fun loadPush() = scope.launch {
+        pushBusy = true; pushError = null
+        try {
+            val o = withContext(Dispatchers.IO) {
+                pushMutex.withLock {
+                    val cur = pushHttp("/config/push", null)
+                    if (store.pushTopic.isBlank() && cur.optString("ntfy_topic").isNotBlank()) {
+                        store.pushUrl = cur.optString("ntfy_url", store.pushUrl)
+                        store.pushTopic = cur.optString("ntfy_topic")
+                        store.pushEnabled = true
+                        cur.optJSONObject("events")?.let { ev -> Store.PUSH_KINDS.forEach { k -> if (ev.has(k)) store.setPushKindOn(k, ev.optBoolean(k, true)) } }
+                    }
+                    val want = pushBody()
+                    if (pushDiffers(cur, want)) pushHttp("/config/push", want) else cur
+                }
+            }
+            pushCfg = o
+        } catch (e: CancellationException) { throw e
+        } catch (e: Exception) { pushError = e.message ?: e.javaClass.simpleName } finally { pushBusy = false }
+    }
+
+    /** Writes the phone's push settings (already saved in the phone store) to the relay. The body is taken at call time. */
+    fun savePush() {
+        val body = pushBody()
+        scope.launch {
+            pushBusy = true; pushError = null
+            try {
+                val o = withContext(Dispatchers.IO) { pushMutex.withLock { pushHttp("/config/push", body) } }
+                pushCfg = o
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { pushError = e.message ?: e.javaClass.simpleName } finally { pushBusy = false }
+        }
+    }
+
+    /** Syncs the settings, then asks the relay to send one test message to the topic now. */
+    fun testPush() {
+        val body = pushBody()
+        scope.launch {
+            pushBusy = true; pushError = null; pushTestResult = null
+            try {
+                val (cfg, code) = withContext(Dispatchers.IO) {
+                    pushMutex.withLock {
+                        val c = pushHttp("/config/push", body)
+                        c to pushHttp("/config/push/test", null).optInt("status")
+                    }
+                }
+                pushCfg = cfg; pushTestResult = code
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { pushError = e.message ?: e.javaClass.simpleName } finally { pushBusy = false }
+        }
+    }
+
     /** Per-session context window (used to max tokens) from session.stats (older gateways: session.usage); only sessions with a known max are listed. */
     var sessionCtx by mutableStateOf<Map<String, Pair<Long, Long>>>(emptyMap())
     /** lastActive each session had when its context was last fetched: unchanged sessions are not asked again (a refresh used to fire ~100 RPCs). */

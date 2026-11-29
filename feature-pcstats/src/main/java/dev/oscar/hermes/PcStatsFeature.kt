@@ -36,7 +36,9 @@ class PcStatsFeature : UiFeature {
     lateinit var hub: ChatController
     val store get() = hub.store
     override fun attach(hub: ChatController) { this.hub = hub }
-    @Composable override fun Slot(vm: ChatViewModel, name: String) { if (name == "pc.top") PcStatsBar(vm) }
+    @Composable override fun Slot(vm: ChatViewModel, name: String) {
+        if (name == "pc.top") { PcStatsBar(vm); PcRestartCard(vm) }
+    }
 
     /** PC resource samples (CPU/mem/GPU %), polled by the PC page while it is visible; keeps the last 300 points. */
     var pcStats by mutableStateOf<List<PcStat>>(emptyList())
@@ -53,6 +55,15 @@ class PcStatsFeature : UiFeature {
         }.getOrNull()
     }
     fun addPcStat(s: PcStat) { pcStats = (pcStats + s).takeLast(300) }
+
+    /** Phone-triggered PC restart. True when the relay accepted it and, for relay/tray (the relay goes down), it answers /health again within 60 s. */
+    suspend fun restartPc(t: PcRestart.Target): Boolean = withContext(Dispatchers.IO) {
+        val key = store.apiKey ?: return@withContext false
+        val base = store.relayBase()
+        if (!PcRestart.request(hub.relayHttp, base, key, t)) return@withContext false
+        if (t == PcRestart.Target.GATEWAY) true // the relay stays up: nothing to wait for
+        else PcRestart.waitHealthy(hub.relayHttp, base, afterMs = 3000)
+    }
 }
 
 val ChatController.pcs: PcStatsFeature get() = feature<PcStatsFeature>()!!

@@ -90,11 +90,11 @@ fun AdminScreen(vm: ChatViewModel) {
         }
         if (section == "usage") ProfileChips(vm.c.conn.orderedProfiles.map { it.first }.ifEmpty { listOf(prof) }, prof, usageSel) { usageSel = it }
         if (section == "logs") LogFileChips(logFile) { logFile = it }
-        Loaded(f, dashPath(section, logFile), if (section == "usage") usageProfile else prof) { r -> when (section) {
-            "skills" -> SkillsList(r.arr()) { picked = ToggleTarget(true, it) }
+        if (section == "skills") Box(Modifier.weight(1f).fillMaxWidth()) { SkillsManage(vm, f, prof) }
+        else if (section == "plugins") Box(Modifier.weight(1f).fillMaxWidth()) { PluginsSection(vm, prof) }
+        else Loaded(f, dashPath(section, logFile), if (section == "usage") usageProfile else prof) { r -> when (section) {
             "memory" -> MemoryView(r.obj())
             "tools" -> ToolsetsList(r.arr()) { picked = ToggleTarget(false, it) }
-            "plugins" -> PluginsList(r.arr())
             "cron" -> CronList(r.obj())
             "env" -> EnvList(r.obj())
             "mcp" -> McpList(r.obj())
@@ -144,7 +144,7 @@ private fun ProfileChips(names: List<String>, current: String, selected: String,
 }
 
 /** Path of a section on the dashboard API (section id == path here). */
-private fun dashPath(section: String, logFile: String = "agent"): String = when (section) {
+internal fun dashPath(section: String, logFile: String = "agent"): String = when (section) {
     "tools" -> "tools/toolsets"
     "plugins" -> "dashboard/plugins"
     "usage" -> "analytics/usage"
@@ -156,7 +156,7 @@ private fun dashPath(section: String, logFile: String = "agent"): String = when 
 
 /** Loading / error / 503 "dashboard still starting" handling around one section. */
 @Composable
-private fun Loaded(f: AdminFeature, path: String, profile: String, content: @Composable (AdminResp) -> Unit) {
+internal fun Loaded(f: AdminFeature, path: String, profile: String, content: @Composable (AdminResp) -> Unit) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(path, profile, f.reloadKey) { f.load(path, profile) }
     val r = f.data[f.key(path, profile)]
@@ -184,7 +184,7 @@ private fun Loaded(f: AdminFeature, path: String, profile: String, content: @Com
 }
 
 @Composable
-private fun EmptyBox() = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+internal fun EmptyBox() = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
     Text(stringResource(R.string.admin_empty), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
@@ -198,13 +198,13 @@ private fun Flag(text: String, color: Color) {
 }
 
 @Composable
-private fun SectionTitle(text: String) {
+internal fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(top = 4.dp, bottom = 2.dp))
 }
 
 @Composable
-private fun Muted(text: String, maxLines: Int = 3) {
+internal fun Muted(text: String, maxLines: Int = 3) {
     Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
@@ -212,7 +212,7 @@ private fun Muted(text: String, maxLines: Int = 3) {
 // ---------------------------------------------------------------- skills
 
 @Composable
-private fun SkillsList(a: JSONArray, onPick: (JSONObject) -> Unit) {
+internal fun SkillsList(a: JSONArray, onPick: (JSONObject) -> Unit) {
     val groups = remember(a) {
         val all = (0 until a.length()).mapNotNull { a.optJSONObject(it) }
         all.groupBy { it.optString("category") }.toSortedMap()
@@ -258,7 +258,7 @@ private fun SkillRow(s: JSONObject, onPick: (JSONObject) -> Unit) {
 // ---------------------------------------------------------------- skill / toolset switches (per profile)
 
 /** The Skills or Tools row that was tapped: [isSkill] picks the PC routes, [item] is that row of the selected profile. */
-private class ToggleTarget(val isSkill: Boolean, val item: JSONObject)
+internal class ToggleTarget(val isSkill: Boolean, val item: JSONObject)
 
 /** One profile's switch state in [ToggleDialog]: [enabled] is null while loading, when missing, or after a failed fetch. */
 private data class ProfileToggle(
@@ -267,7 +267,7 @@ private data class ProfileToggle(
 
 /** Detail of one skill / toolset with a Switch per profile; every change asks first, then PUTs it to the PC. */
 @Composable
-private fun ToggleDialog(f: AdminFeature, target: ToggleTarget, profiles: List<String>, onDismiss: () -> Unit) {
+internal fun ToggleDialog(f: AdminFeature, target: ToggleTarget, profiles: List<String>, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     val name = target.item.text("name")
     val label = target.item.text("label").ifBlank { name }
@@ -612,7 +612,7 @@ private fun num(n: Long): String = when {
 private fun cost(d: Double): String = "$" + String.format(Locale.US, "%.3f", d)
 
 /** optString that yields "" for JSON null (optString would give the text "null"). */
-private fun JSONObject.text(k: String): String = if (isNull(k)) "" else optString(k)
+internal fun JSONObject.text(k: String): String = if (isNull(k)) "" else optString(k)
 
 private fun JSONObject.objects(k: String): List<JSONObject> =
     optJSONArray(k)?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) } }.orEmpty()

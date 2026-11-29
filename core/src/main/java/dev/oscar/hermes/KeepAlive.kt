@@ -10,6 +10,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
 /** Foreground service that keeps the process (and the ViewModel's relay WebSocket) alive in the
  *  background. Runs while the app's task exists; swiping the app away stops it. */
@@ -30,11 +34,12 @@ class KeepAliveService : Service() {
         // Screen locked: keep the CPU awake so the gateway socket (and its pings) stays up. No Wi-Fi high-perf lock (big drain).
         // Saver mode: no wake lock at all; the exempted app still gets network in Doze maintenance windows.
         applyWake()
+        ntfy.start()   // push subscriber: idempotent, re-checks its settings itself
         if (psReceiver == null) {   // "follow system" mode: re-evaluate when the system battery saver toggles
             psReceiver = object : android.content.BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) { applyWake() } }
             registerReceiver(psReceiver, android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED))
         }
-        return START_NOT_STICKY
+        return START_STICKY   // the system recreates it if the process is killed
     }
 
     private var psReceiver: android.content.BroadcastReceiver? = null
@@ -47,9 +52,21 @@ class KeepAliveService : Service() {
     }
 
     private var wake: android.os.PowerManager.WakeLock? = null
-    override fun onDestroy() { runCatching { wake?.release() }; wake = null; psReceiver?.let { runCatching { unregisterReceiver(it) } }; psReceiver = null; super.onDestroy() }
+    private val ntfyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ntfy by lazy { NtfySubscriber(applicationContext, ntfyScope) }
+    override fun onDestroy() {
+        ntfy.stop(); ntfyScope.cancel()
+        runCatching { wake?.release() }; wake = null; psReceiver?.let { runCatching { unregisterReceiver(it) } }; psReceiver = null; super.onDestroy()
+    }
 
-    override fun onTaskRemoved(rootIntent: Intent?) { stopSelf() }
+    /** Swiped away from recents: schedule a restart a few seconds later so the connection comes back on its own. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val pi = android.app.PendingIntent.getForegroundService(this, 9, Intent(this, KeepAliveService::class.java),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
+        getSystemService(android.app.AlarmManager::class.java)
+            .set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, android.os.SystemClock.elapsedRealtime() + 3000, pi)
+        super.onTaskRemoved(rootIntent)
+    }
 
     companion object {
         /** Saver mode, or "system" while Android's own battery saver is on. */
@@ -57,7 +74,11 @@ class KeepAliveService : Service() {
             val m = ctx.getSharedPreferences("hermes", Context.MODE_PRIVATE).getString("powerMode", "balanced")
             return m == "saver" || (m == "system" && ctx.getSystemService(android.os.PowerManager::class.java).isPowerSaveMode)
         }
-        fun start(ctx: Context) = runCatching { ctx.startForegroundService(Intent(ctx, KeepAliveService::class.java)) }
+        /** Remembered on the phone so BootReceiver restarts the service after a reboot / app update. */
+        fun start(ctx: Context) {
+            ctx.getSharedPreferences("keepalive", Context.MODE_PRIVATE).edit().putBoolean("on", true).apply()
+            runCatching { ctx.startForegroundService(Intent(ctx, KeepAliveService::class.java)) }
+        }
 
         /** Doze still cuts the network unless the app is exempt from battery optimisation: ask once. */
         @android.annotation.SuppressLint("BatteryLife")
@@ -68,7 +89,10 @@ class KeepAliveService : Service() {
             prefs.edit().putBoolean("asked", true).apply()
             runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:" + ctx.packageName))) }
         }
-        fun stop(ctx: Context) = runCatching { ctx.stopService(Intent(ctx, KeepAliveService::class.java)) }
+        fun stop(ctx: Context) {
+            ctx.getSharedPreferences("keepalive", Context.MODE_PRIVATE).edit().putBoolean("on", false).apply()
+            runCatching { ctx.stopService(Intent(ctx, KeepAliveService::class.java)) }
+        }
     }
 }
 
@@ -77,7 +101,12 @@ object Notify {
     const val CH_SERVICE = "keepalive"
     const val CH_ALERTS = "alerts"
     const val CH_REPLIES = "replies"
+    const val CH_APPROVALS = "approvals"   // approval / clarify requests: high importance
+    const val CH_CRON = "cron"             // scheduled / background jobs finished
+    const val CH_SUBAGENTS = "subagents"   // sub-agent finished or failed
     @Volatile var visible = false
+    /** When a local alert was last shown; the push subscriber skips messages that would duplicate it. */
+    @Volatile var lastAlertAt = 0L
     private var nextId = 100
     /** "$session|$kind" -> notification ids, so answered prompts / seen replies can be cleared (on any device). */
     private val shown = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
@@ -99,6 +128,9 @@ object Notify {
         nm.createNotificationChannel(NotificationChannel(CH_SERVICE, c.getString(R.string.ch_connection), NotificationManager.IMPORTANCE_MIN))
         nm.createNotificationChannel(NotificationChannel(CH_ALERTS, c.getString(R.string.ch_alerts), NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_REPLIES, c.getString(R.string.ch_replies), NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_APPROVALS, c.getString(R.string.ch_approvals), NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_CRON, c.getString(R.string.ch_cron), NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(NotificationChannel(CH_SUBAGENTS, c.getString(R.string.ch_subagents), NotificationManager.IMPORTANCE_DEFAULT))
     }
 
     const val EXTRA_PROFILE = "open_profile"
@@ -124,17 +156,19 @@ object Notify {
               kind: String = "other") {
         if (visible && !force) return
         channels(ctx)
-        alertWith(ctx, title, text, openApp(ctx, profile, session), session?.let { "$it|$kind" })
+        val channel = if (kind == "approval" || kind == "clarify") CH_APPROVALS else CH_ALERTS
+        alertWith(ctx, title, text, openApp(ctx, profile, session), session?.let { "$it|$kind" }, channel)
     }
 
-    private fun alertWith(ctx: Context, title: String, text: String, tap: PendingIntent, key: String? = null) {
-        val n = Notification.Builder(ctx, CH_ALERTS)
+    private fun alertWith(ctx: Context, title: String, text: String, tap: PendingIntent, key: String? = null, channel: String = CH_ALERTS) {
+        val n = Notification.Builder(ctx, channel)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(title).setContentText(text.take(300))
             .setStyle(Notification.BigTextStyle().bigText(text.take(1000)))
             .setContentIntent(tap).setAutoCancel(true).build()
         val id = nextId++
         runCatching { ctx.getSystemService(NotificationManager::class.java).notify(id, n) }
+        lastAlertAt = System.currentTimeMillis()
         key?.let { shown.getOrPut(it) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(id) }
     }
 }

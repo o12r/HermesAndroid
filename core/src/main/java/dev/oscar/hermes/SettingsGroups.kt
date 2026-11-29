@@ -38,6 +38,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.material3.Switch
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -251,6 +263,115 @@ fun DelegationSettingsGroup(vm: ChatViewModel) {
                 saving = true; vm.c.proj.loadDelegSettings(o)
             }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.save)) }
         }
+    }
+}
+
+private const val PUSH_TOPIC_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+private val PUSH_TOPIC_RE = Regex("[-_A-Za-z0-9]{1,64}")
+private val PUSH_URL_RE = Regex("https?://[^\\s/?#]+[^\\s?#]*")
+
+/** 24 random url-safe characters (letters and digits) from SecureRandom. */
+fun randomPushTopic(): String {
+    val r = java.security.SecureRandom()
+    return (1..24).map { PUSH_TOPIC_CHARS[r.nextInt(PUSH_TOPIC_CHARS.length)] }.joinToString("")
+}
+
+private fun pushBatteryOk(ctx: Context): Boolean =
+    (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+
+/** Asks Android to exempt this app from battery optimisation; falls back to the global battery-optimisation list. */
+private fun openBatterySettings(ctx: Context) {
+    val flags = if (ctx is Activity) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
+    val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName)).addFlags(flags)
+    runCatching { ctx.startActivity(req) }.recoverCatching {
+        ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(flags))
+    }
+}
+
+/** Phone push (ntfy) settings. Saved on the phone at once and copied to the PC relay (/config/push). */
+@Composable
+fun PushSettingsGroup(vm: ChatViewModel) {
+    val p = vm.c.proj
+    val st = vm.c.store
+    val ctx = LocalContext.current
+    var enabled by remember { mutableStateOf(st.pushEnabled) }
+    var url by remember { mutableStateOf(st.pushUrl) }
+    var topic by remember { mutableStateOf(st.pushTopic) }
+    val kinds = remember { mutableStateMapOf<String, Boolean>().apply { Store.PUSH_KINDS.forEach { put(it, st.pushKindOn(it)) } } }
+    var urlErr by remember { mutableStateOf<String?>(null) }
+    var topicErr by remember { mutableStateOf<String?>(null) }
+    var battery by remember { mutableStateOf(pushBatteryOk(ctx)) }
+    val badUrl = stringResource(R.string.pushui_url_bad)
+    val badTopic = stringResource(R.string.pushui_topic_bad)
+    LaunchedEffect(Unit) { p.loadPush() }
+    // Re-read the phone store after each relay answer (first-load adoption, or a save finished).
+    LaunchedEffect(p.pushCfg) {
+        enabled = st.pushEnabled; url = st.pushUrl; topic = st.pushTopic
+        Store.PUSH_KINDS.forEach { kinds[it] = st.pushKindOn(it) }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { battery = pushBatteryOk(ctx) }
+
+    fun commitUrl() {
+        val u = url.trim().trimEnd('/')
+        if (u == st.pushUrl) { urlErr = null; return }
+        if (!PUSH_URL_RE.matches(u)) { urlErr = badUrl; return }
+        urlErr = null; st.pushUrl = u; url = u; p.savePush()
+    }
+    fun commitTopic(t: String) {
+        val v = t.trim()
+        if (v == st.pushTopic) { topicErr = null; return }
+        if (v.isNotEmpty() && !PUSH_TOPIC_RE.matches(v)) { topicErr = badTopic; return }
+        topicErr = null; st.pushTopic = v; topic = v; p.savePush()
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.pushui_title), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            InfoIcon(stringResource(R.string.pushui_title), stringResource(R.string.pushui_info))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.pushui_enable), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Switch(enabled, { on ->
+                if (on && topic.isBlank()) { topic = randomPushTopic(); st.pushTopic = topic }
+                enabled = on; st.pushEnabled = on; p.savePush()
+            })
+        }
+        OutlinedTextField(url, { url = it; urlErr = null }, label = { Text(stringResource(R.string.pushui_url)) }, singleLine = true,
+            enabled = !p.pushBusy, isError = urlErr != null, supportingText = { urlErr?.let { Text(it) } },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            keyboardActions = KeyboardActions(onDone = { commitUrl() }),
+            modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused) commitUrl() })
+        OutlinedTextField(topic, { topic = it; topicErr = null }, label = { Text(stringResource(R.string.pushui_topic)) }, singleLine = true,
+            enabled = !p.pushBusy, isError = topicErr != null, supportingText = { topicErr?.let { Text(it) } },
+            keyboardActions = KeyboardActions(onDone = { commitTopic(topic) }),
+            modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused) commitTopic(topic) })
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = { topicErr = null; topic = randomPushTopic(); st.pushTopic = topic; p.savePush() },
+                enabled = !p.pushBusy, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.pushui_topic_random)) }
+            InfoIcon(stringResource(R.string.pushui_topic), stringResource(R.string.pushui_topic_info))
+        }
+        Text(stringResource(R.string.pushui_events), style = MaterialTheme.typography.bodyMedium)
+        listOf("reply" to R.string.pushui_kind_reply, "approval" to R.string.pushui_kind_approval,
+            "cron" to R.string.pushui_kind_cron, "subagent" to R.string.pushui_kind_subagent).forEach { (k, label) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(label), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                Switch(kinds[k] == true, { on -> kinds[k] = on; st.setPushKindOn(k, on); p.savePush() }, enabled = !p.pushBusy)
+            }
+        }
+        OutlinedButton(onClick = { p.testPush() }, enabled = enabled && topic.isNotBlank() && !p.pushBusy, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.pushui_test))
+        }
+        if (p.pushBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        p.pushTestResult?.let { Text(stringResource(R.string.pushui_test_ok, it), style = MaterialTheme.typography.bodySmall) }
+        p.pushError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.pushui_battery), style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(if (battery) R.string.pushui_battery_ok else R.string.pushui_battery_restricted), style = MaterialTheme.typography.bodySmall)
+            }
+            InfoIcon(stringResource(R.string.pushui_battery), stringResource(R.string.pushui_battery_info))
+        }
+        OutlinedButton(onClick = { openBatterySettings(ctx) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pushui_battery_btn)) }
     }
 }
 

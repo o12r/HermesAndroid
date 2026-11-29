@@ -265,6 +265,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
 
     val conn = ConnectionController(this)
     val proj = ProjectController(this)
+    val skp = SkillPluginController(this)
     val pc = PcController(this)
     val msg = MessageController(this)
 
