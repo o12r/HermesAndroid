@@ -302,8 +302,10 @@ $toast | Add-Member -MemberType ScriptMethod -Name Show -Value {
 }
 $tray.Icon = $Icons.warn; $tray.Text = "Hermes Android"; $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$miRelay = $menu.Items.Add("…"); $miGw = $menu.Items.Add("…"); $miTs = $menu.Items.Add("…")
-foreach ($m in $miRelay, $miGw, $miTs) { $m.Enabled = $false }
+$miRelay = $menu.Items.Add("…"); $miGw = $menu.Items.Add("…")
+$PcVer = try { (Get-Content (Join-Path $Launch "pc-version.txt") -Raw -ErrorAction Stop).Trim() } catch { "" }
+$miVer = $menu.Items.Add("Hermes Android " + $(if ($PcVer) { $PcVer } else { "(" + (T "version unknown" "版本未知") + ")" }))
+foreach ($m in $miRelay, $miGw, $miVer) { $m.Enabled = $false }
 $miCl = New-Object System.Windows.Forms.ToolStripMenuItem "…"; [void]$menu.Items.Add($miCl)
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $menu.Items.Add((T "Restart relay" "重启中继")).add_Click({ Restart-Relay; $toast.Show(3000, "Hermes", (T "Restarting the relay…" "正在重启中继…"), "Info") })
@@ -437,7 +439,6 @@ function Tick {
     }
     $miRelay.Text = "$($mark[$now.relay])  $($names.relay) :$Port  $($word[$now.relay])"
     $miGw.Text    = "$($mark[$now.gw])  $($names.gw)  $($word[$now.gw])"
-    $miTs.Text    = "$($mark[$now.ts])  $($names.ts)  $($word[$now.ts])"
     try {
         $cl = @((Invoke-RestMethod "http://127.0.0.1:$Port/_clients" -TimeoutSec 3).clients)
         $via = @{ tailscale = "Tailscale"; lan = "LAN"; hotspot = (T "Hotspot" "热点"); other = (T "Other" "其他") }
