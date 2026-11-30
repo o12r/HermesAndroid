@@ -1896,11 +1896,13 @@ _RESTART_SCRIPTS = {"gateway": _PS_GATEWAY,
 def _restart_spawn(script: str) -> list:
     """Starts [script] as a detached, windowless PowerShell (argument list). Returns the argv; dry run starts nothing."""
     import base64
+    dbg = os.path.join(os.environ.get("LOCALAPPDATA", ""), "hermes", "launchers", "restart-helper.log")
+    script = "try { Start-Transcript -Path '" + dbg + "' -Force | Out-Null } catch {}; " + script
     argv = [_PS_EXE, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
             "-EncodedCommand", base64.b64encode(script.encode("utf-16-le")).decode("ascii")]
     if not RESTART_DRY_RUN:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | NO_WINDOW)
+                         close_fds=True, creationflags=CREATE_NEW_PROCESS_GROUP | NO_WINDOW)
     return argv
 
 
@@ -1946,7 +1948,7 @@ def _power_spawn(argv: list) -> None:
     """Starts [argv] (shutdown.exe) detached and windowless. Dry run (RESTART_DRY_RUN) starts nothing."""
     if not RESTART_DRY_RUN:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | NO_WINDOW)
+                         close_fds=True, creationflags=CREATE_NEW_PROCESS_GROUP | NO_WINDOW)
 
 
 async def pc_power(req: web.Request):
