@@ -32,7 +32,7 @@ interface Platform {
     val updater: Updater
     /** Downloads [name] from the PC outbox into the app cache (no Downloads copy; the PC keeps the file); returns the cached file's uri. */
     /** [key] identifies the outbox entry (name|time) so two files with the same name never share a cache file. */
-    suspend fun fetchInbox(name: String, key: String, progress: (Int) -> Unit): String
+    suspend fun fetchInbox(name: String, key: String, hostId: String, progress: (Int) -> Unit): String
     /** Copies a cached file (uri from [fetchInbox]) into the user's Downloads as [name]; returns the saved file's uri. */
     fun saveFromCache(uri: String, name: String): String
     /** Copies [file] into the user's Downloads as [name]; returns its uri. */

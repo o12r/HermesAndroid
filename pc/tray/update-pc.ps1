@@ -25,7 +25,7 @@ try {
     function Put($sub, $files) { foreach ($f in $files) { Copy-Item (Join-Path $Here "$sub\$f") $Launch -Force } }
     Put "relay" @("hermes-phone-relay.py", "ensure-phone-relay.ps1", "ensure-phone-relay.vbs", "send-to-phone.py")
     Copy-Item (Join-Path $Here "pair_page.py") $Launch -Force
-    Put "tray" @("hermes-tray.ps1", "hermes-tray.vbs", "tailscale-connect.ps1", "hotspot.ps1", "install-tray-task.ps1", "update-pc.ps1")
+    Put "tray" @("hermes-tray.ps1", "hermes-tray.vbs", "hermes-relay.ico", "tailscale-connect.ps1", "hotspot.ps1", "install-tray-task.ps1", "update-pc.ps1")
     Put "vdisplay" @("hermes-vdisplay.py", "live_sessions.py", "install-vdd.ps1")
     Copy-Item (Join-Path $Here "vdisplay\sudovda") $Launch -Recurse -Force
     Put "elevate" @("hermes-elevate.py", "install-elevate.ps1")

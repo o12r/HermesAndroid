@@ -83,6 +83,7 @@ internal fun SkillsInstalled(installed: JSONArray, onOpen: (SkillTarget) -> Unit
 @Composable
 internal fun SkillsHub(vm: ChatViewModel, prof: String, onOpen: (SkillTarget) -> Unit) {
     val ctl = vm.c.skp
+    val hid = vm.c.activeHostId()
     val scope = rememberCoroutineScope()
     var q by rememberSaveable { mutableStateOf("") }
     val hits = ctl.hubSkills
@@ -95,7 +96,7 @@ internal fun SkillsHub(vm: ChatViewModel, prof: String, onOpen: (SkillTarget) ->
                 label = { Text(stringResource(R.string.skl_hub_query)) }, modifier = Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
             Button(enabled = q.isNotBlank() && !busy,
-                onClick = { scope.launch { ctl.searchSkills(q.trim(), prof) } }) {
+                onClick = { scope.launch { ctl.searchSkills(hid, q.trim(), prof) } }) {
                 Text(stringResource(R.string.skl_hub_search))
             }
         }
@@ -142,8 +143,10 @@ private fun HubSkillRow(h: JSONObject, onClick: () -> Unit) {
 internal fun SkillsManage(vm: ChatViewModel, f: AdminFeature, prof: String) {
     var tab by rememberSaveable { mutableStateOf("installed") }
     var open by remember { mutableStateOf<SkillTarget?>(null) }
+    // Single-profile calls (hub search, a not-installed skill) use the host's first profile while the ALL view is on.
+    val one = if (prof == ADMIN_ALL_PROFILES) f.profilesOf(vm.c.activeHostId()).firstOrNull() ?: "default" else prof
     open?.let { t ->
-        SkillDetailPage(vm, f, prof, t) { open = null }
+        SkillDetailPage(vm, f, one, t) { open = null }
         return
     }
     Column(Modifier.fillMaxSize()) {
@@ -156,7 +159,7 @@ internal fun SkillsManage(vm: ChatViewModel, f: AdminFeature, prof: String) {
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (tab == "installed") Loaded(f, dashPath("skills"), prof) { r -> SkillsInstalled(r.arr()) { open = it } }
-            else SkillsHub(vm, prof) { open = it }
+            else SkillsHub(vm, one) { open = it }
         }
     }
 }
@@ -168,15 +171,18 @@ internal fun SkillsManage(vm: ChatViewModel, f: AdminFeature, prof: String) {
  * optional all-profiles scope). Installed skills also open the per-profile switches (the existing toggle).
  */
 @Composable
-internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, prof: String, target: SkillTarget, onBack: () -> Unit) {
+internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, shownProf: String, target: SkillTarget, onBack: () -> Unit) {
     val ctl = vm.c.skp
+    val hid = vm.c.activeHostId()
     val scope = rememberCoroutineScope()
+    // An installed row carries its own profile (ALL view): every action below acts on that profile.
+    val prof = target.row.text("profile").ifBlank { shownProf }
     var installed by remember { mutableStateOf(target.installed) }
     var dialog by remember { mutableStateOf<String?>(null) }
     var switches by remember { mutableStateOf(false) }
     val provenance = target.row.text("provenance")
     val managed = provenance != "bundled"
-    LaunchedEffect(target.name, prof, installed) { if (installed) ctl.loadSkillDetail(target.name, prof) }
+    LaunchedEffect(target.name, prof, installed) { if (installed) ctl.loadSkillDetail(hid, target.name, prof) }
     val detail = ctl.skillDetail?.takeIf { it.optString("name") == target.name }
     val file = ctl.skillFile
     val err = ctl.error
@@ -211,7 +217,7 @@ internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, prof: String, t
             } else if (detail == null) {
                 if (ctl.skillDetailError != null) {
                     Muted(stringResource(R.string.admin_error, ctl.skillDetailError ?: ""), 3)
-                    Button(onClick = { scope.launch { ctl.loadSkillDetail(target.name, prof) } }) { Text(stringResource(R.string.admin_retry)) }
+                    Button(onClick = { scope.launch { ctl.loadSkillDetail(hid, target.name, prof) } }) { Text(stringResource(R.string.admin_retry)) }
                 } else Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
                 Markdown(detail.optString("markdown"))
@@ -221,7 +227,7 @@ internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, prof: String, t
                     val p = files?.optString(i).orEmpty()
                     if (p.isNotBlank()) Text(p, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
                         modifier = Modifier.fillMaxWidth().clickable {
-                            scope.launch { ctl.loadSkillFile(target.name, p, prof) }
+                            scope.launch { ctl.loadSkillFile(hid, target.name, p, prof) }
                         }.padding(vertical = 6.dp))
                 }
             }
@@ -249,8 +255,7 @@ internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, prof: String, t
         }
     }
     if (switches && installed) {
-        ToggleDialog(f, ToggleTarget(true, target.row),
-            vm.c.conn.orderedProfiles.map { it.first }.ifEmpty { listOf(prof) }) { switches = false }
+        ToggleDialog(f, hid, ToggleTarget(true, target.row), f.profilesOf(hid)) { switches = false }
     }
     dialog?.let { kind ->
         var all by remember { mutableStateOf(false) }
@@ -278,13 +283,13 @@ internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, prof: String, t
                 TextButton(enabled = !ctl.busy, onClick = {
                     dialog = null
                     when (kind) {
-                        "install" -> ctl.installSkill(target.row.text("identifier").ifBlank { target.name }, all, prof) {
+                        "install" -> ctl.installSkill(hid, target.row.text("identifier").ifBlank { target.name }, all, prof) {
                             installed = true; f.refresh()
                         }
-                        "update" -> ctl.updateSkill(target.name, all, prof) {
-                            f.refresh(); scope.launch { ctl.loadSkillDetail(target.name, prof) }
+                        "update" -> ctl.updateSkill(hid, target.name, all, prof) {
+                            f.refresh(); scope.launch { ctl.loadSkillDetail(hid, target.name, prof) }
                         }
-                        else -> ctl.uninstallSkill(target.name, all, prof) { f.refresh(); onBack() }
+                        else -> ctl.uninstallSkill(hid, target.name, all, prof) { f.refresh(); onBack() }
                     }
                 }) { Text(stringResource(when (kind) {
                     "install" -> R.string.skl_install
@@ -298,19 +303,27 @@ internal fun SkillDetailPage(vm: ChatViewModel, f: AdminFeature, prof: String, t
 
 // ---------------------------------------------------------------- plugins
 
-/** Installed plugins of [prof] with an enable switch per row, catalog-backed install dialog. */
+/**
+ * Installed plugins with an enable switch per row and a catalog-backed install dialog.
+ * ALL view: the plugins of every profile, each row carries its profile and toggles / opens / removes on it.
+ */
 @Composable
-internal fun PluginsSection(vm: ChatViewModel, prof: String) {
+internal fun PluginsSection(vm: ChatViewModel, f: AdminFeature, prof: String, profiles: List<String>) {
     val ctl = vm.c.skp
+    val hid = vm.c.activeHostId()
+    val all = prof == ADMIN_ALL_PROFILES
+    val one = if (all) profiles.first() else prof
     var reload by remember { mutableStateOf(0) }
-    var open by remember { mutableStateOf<String?>(null) }
+    var open by remember { mutableStateOf<Pair<String, String>?>(null) }
     var installing by remember { mutableStateOf(false) }
-    LaunchedEffect(prof, reload) { ctl.loadPlugins(prof) }
-    open?.let { name ->
-        PluginDetailPage(vm, prof, name, onBack = { open = null; reload++ })
+    LaunchedEffect(prof, reload, hid, profiles) { if (all) f.loadPluginsAll(hid, profiles) else ctl.loadPlugins(hid, prof) }
+    open?.let { (p, name) ->
+        PluginDetailPage(vm, p, name, onBack = { open = null; reload++ })
         return
     }
-    val list = ctl.plugins
+    val list = if (all) f.pluginsAll(hid, profiles) else ctl.plugins
+    val busy = if (all) f.pluginsAllBusy else ctl.pluginsBusy
+    val err = if (all) f.pluginsErrors.entries.joinToString("; ") { "${it.key}: ${it.value}" }.ifBlank { null } else ctl.pluginsError
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             InfoIcon(stringResource(R.string.plg_info_title), stringResource(R.string.plg_info_text))
@@ -319,19 +332,20 @@ internal fun PluginsSection(vm: ChatViewModel, prof: String) {
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                list == null && ctl.pluginsBusy -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                list == null && busy -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 list == null -> Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(stringResource(R.string.admin_error, ctl.pluginsError ?: ""), style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.admin_error, err ?: ""), style = MaterialTheme.typography.bodyMedium)
                     Button(onClick = { reload++ }) { Text(stringResource(R.string.admin_retry)) }
                 }
                 list.isEmpty() -> EmptyBox()
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(list, key = { "plg:" + it.text("name") }) { p ->
+                    items(list, key = { "plg:" + it.text("profile") + ":" + it.text("name") }) { p ->
+                        val own = p.text("profile").ifBlank { one }
                         PluginRow(p, ctl.busy, onToggle = { on ->
-                            ctl.setPluginEnabled(p.text("name"), on, false, prof) { reload++ }
-                        }, onOpen = { open = p.text("name") })
+                            ctl.setPluginEnabled(hid, p.text("name"), on, false, own) { reload++ }
+                        }, onOpen = { open = own to p.text("name") })
                     }
                 }
             }
@@ -344,7 +358,7 @@ internal fun PluginsSection(vm: ChatViewModel, prof: String) {
             Muted(stringResource(R.string.admin_error, ctl.error ?: ""), 3)
         }
     }
-    if (installing) PluginInstallDialog(vm, prof, onDismiss = { installing = false }) { installing = false; reload++ }
+    if (installing) PluginInstallDialog(vm, one, startAll = all, onDismiss = { installing = false }) { installing = false; reload++ }
 }
 
 @Composable
@@ -353,7 +367,7 @@ private fun PluginRow(p: JSONObject, busy: Boolean, onToggle: (Boolean) -> Unit,
     Card(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(p.text("name"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f),
+                Text(p.text("name") + profileTag(p), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f),
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Switch(checked = enabled, enabled = !busy, onCheckedChange = onToggle)
             }
@@ -374,9 +388,10 @@ private fun PluginRow(p: JSONObject, busy: Boolean, onToggle: (Boolean) -> Unit,
 @Composable
 internal fun PluginDetailPage(vm: ChatViewModel, prof: String, name: String, onBack: () -> Unit) {
     val ctl = vm.c.skp
+    val hid = vm.c.activeHostId()
     val scope = rememberCoroutineScope()
     var confirmRemove by remember { mutableStateOf(false) }
-    LaunchedEffect(name, prof) { ctl.loadPluginDetail(name, prof) }
+    LaunchedEffect(name, prof) { ctl.loadPluginDetail(hid, name, prof) }
     val d = ctl.pluginDetail?.takeIf { it.optString("name") == name }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -392,7 +407,7 @@ internal fun PluginDetailPage(vm: ChatViewModel, prof: String, name: String, onB
             when {
                 d == null && ctl.pluginDetailError != null -> {
                     Muted(stringResource(R.string.admin_error, ctl.pluginDetailError ?: ""), 3)
-                    Button(onClick = { scope.launch { ctl.loadPluginDetail(name, prof) } }) { Text(stringResource(R.string.admin_retry)) }
+                    Button(onClick = { scope.launch { ctl.loadPluginDetail(hid, name, prof) } }) { Text(stringResource(R.string.admin_retry)) }
                 }
                 d == null -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 else -> {
@@ -443,7 +458,7 @@ internal fun PluginDetailPage(vm: ChatViewModel, prof: String, name: String, onB
             confirmButton = {
                 TextButton(enabled = !ctl.busy, onClick = {
                     confirmRemove = false
-                    ctl.removePlugin(name, all, prof) { onBack() }
+                    ctl.removePlugin(hid, name, all, prof) { onBack() }
                 }) { Text(stringResource(R.string.plg_remove)) }
             },
             dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.cancel)) } })
@@ -455,12 +470,13 @@ internal fun PluginDetailPage(vm: ChatViewModel, prof: String, name: String, onB
  * the field. The dialog stays open with progress while the PC installs (up to two minutes); close is disabled then.
  */
 @Composable
-private fun PluginInstallDialog(vm: ChatViewModel, prof: String, onDismiss: () -> Unit, onDone: () -> Unit) {
+private fun PluginInstallDialog(vm: ChatViewModel, prof: String, startAll: Boolean, onDismiss: () -> Unit, onDone: () -> Unit) {
     val ctl = vm.c.skp
+    val hid = vm.c.activeHostId()
     val scope = rememberCoroutineScope()
     var id by rememberSaveable { mutableStateOf("") }
     var enable by rememberSaveable { mutableStateOf(true) }
-    var all by rememberSaveable { mutableStateOf(false) }
+    var all by rememberSaveable { mutableStateOf(startAll) }
     var q by rememberSaveable { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = { if (!ctl.busy) onDismiss() },
@@ -476,7 +492,7 @@ private fun PluginInstallDialog(vm: ChatViewModel, prof: String, onDismiss: () -
                         label = { Text(stringResource(R.string.plg_catalog_search)) }, modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(8.dp))
                     OutlinedButton(enabled = q.isNotBlank() && !ctl.catalogBusy && !ctl.busy,
-                        onClick = { scope.launch { ctl.searchCatalog(q.trim(), prof) } }) { Text(stringResource(R.string.skl_hub_search)) }
+                        onClick = { scope.launch { ctl.searchCatalog(hid, q.trim(), prof) } }) { Text(stringResource(R.string.skl_hub_search)) }
                 }
                 val hits = ctl.catalogPlugins
                 when {
@@ -507,7 +523,7 @@ private fun PluginInstallDialog(vm: ChatViewModel, prof: String, onDismiss: () -
         },
         confirmButton = {
             TextButton(enabled = id.isNotBlank() && !ctl.busy, onClick = {
-                ctl.installPlugin(id.trim(), enable, all, prof) { onDone() }
+                ctl.installPlugin(hid, id.trim(), enable, all, prof) { onDone() }
             }) { Text(stringResource(R.string.plg_install)) }
         },
         dismissButton = { TextButton(enabled = !ctl.busy, onClick = onDismiss) { Text(stringResource(R.string.cancel)) } })

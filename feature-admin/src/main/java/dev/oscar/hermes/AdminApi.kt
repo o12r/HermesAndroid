@@ -24,11 +24,11 @@ data class AdminResp(val code: Int, val body: String, val error: String = "") {
  */
 class AdminApi(private val hub: ChatController) {
 
-    /** GET /dash/<path> for [profile] (the app's selected profile, or any other one for usage). */
-    suspend fun get(path: String, profile: String): AdminResp = withContext(Dispatchers.IO) {
-        val key = hub.store.apiKey ?: return@withContext AdminResp(401, "", hub.s(Str.err_set_key))
+    /** GET /dash/<path> of [profile] on [hostId]; the caller always names both. */
+    suspend fun get(path: String, profile: String, hostId: String): AdminResp = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: return@withContext AdminResp(401, "", hub.s(Str.err_set_key))
         runCatching {
-            hub.relayHttp.newCall(Request.Builder().url(dashUrl(path, profile)).header("Authorization", "Bearer $key").build())
+            hub.relayFor(hostId).http.newCall(Request.Builder().url(dashUrl(path, profile, hostId)).header("Authorization", "Bearer $key").build())
                 .execute().use { r ->
                     val text = r.body?.string().orEmpty()
                     AdminResp(r.code, text, if (r.isSuccessful) "" else errorText(r.code, text))
@@ -37,12 +37,12 @@ class AdminApi(private val hub: ChatController) {
     }
 
     /** PUT /dash/<path> with a JSON body. The relay allows only skills/toggle and tools/toolsets/<name>. */
-    suspend fun put(path: String, profile: String, body: JSONObject): AdminResp = withContext(Dispatchers.IO) {
-        val key = hub.store.apiKey ?: return@withContext AdminResp(401, "", hub.s(Str.err_set_key))
-        val req = Request.Builder().url(dashUrl(path, profile)).header("Authorization", "Bearer $key")
+    suspend fun put(path: String, profile: String, body: JSONObject, hostId: String): AdminResp = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: return@withContext AdminResp(401, "", hub.s(Str.err_set_key))
+        val req = Request.Builder().url(dashUrl(path, profile, hostId)).header("Authorization", "Bearer $key")
             .put(body.toString().toRequestBody(JSON_TYPE)).build()
         runCatching {
-            hub.relayHttp.newCall(req).execute().use { r ->
+            hub.relayFor(hostId).http.newCall(req).execute().use { r ->
                 val text = r.body?.string().orEmpty()
                 AdminResp(r.code, text, if (r.isSuccessful) "" else errorText(r.code, text))
             }
@@ -50,10 +50,10 @@ class AdminApi(private val hub: ChatController) {
     }
 
     /** Relay URL of /dash/<path>; a path may already carry a query (e.g. "logs?file=errors"), the profile is then added with '&'. */
-    private fun dashUrl(path: String, profile: String): String {
+    private fun dashUrl(path: String, profile: String, hostId: String): String {
         val pq = profileQuery(profile).removePrefix("?")
         val sep = if (pq.isEmpty()) "" else if (path.contains('?')) "&$pq" else "?$pq"
-        return hub.store.relayBase().trimEnd('/') + "/dash/" + path.trimStart('/') + sep
+        return hub.relayBaseOf(hostId).trimEnd('/') + "/dash/" + path.trimStart('/') + sep
     }
 
     /** ?profile=<name>, URL-encoded; omitted for 'default' (the dashboard's own default when absent). */

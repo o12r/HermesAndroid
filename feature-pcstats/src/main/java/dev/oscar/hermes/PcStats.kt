@@ -41,12 +41,14 @@ fun PcStatsBar(vm: ChatViewModel) {
     var expanded by remember { mutableStateOf(false) }
     val last = vm.c.pcs.pcStats.lastOrNull()
     // Poll only while this composable is on screen (it is composed only when the PC page is visible).
-    LaunchedEffect(Unit) {
+    // Restarts when the active host changes, so the chart always belongs to the host shown.
+    LaunchedEffect(vm.c.conn.registry.activeHostId) {
+        val hid = vm.c.activeHostId()
         var tick = 0
         while (true) {
-            vm.c.pcs.fetchPcStats()?.let { vm.c.pcs.addPcStat(it) }
+            vm.c.pcs.fetchPcStats(hid)?.let { vm.c.pcs.addPcStat(it, hid) }
             // power history every 5 s (the relay keeps 5 minutes); a failed fetch keeps the previous chart
-            if (tick++ % 5 == 0) vm.c.pcs.fetchPcPowerHistory()?.let { vm.c.pcs.pcPowerHistory = it }
+            if (tick++ % 5 == 0) vm.c.pcs.fetchPcPowerHistory(hid)?.let { vm.c.pcs.setPcPowerHistory(it, hid) }
             delay(1000)
         }
     }

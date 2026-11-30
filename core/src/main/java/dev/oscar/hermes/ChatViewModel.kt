@@ -24,14 +24,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         // Inline replies from reply notifications go to this controller; replies queued while no controller existed go out now.
-        ReplyNotify.deliver = { p, s, t -> sendNotificationReply(p, s, t) }
-        ReplyNotify.flushQueued(app) { p, s, t -> sendNotificationReply(p, s, t) }
+        ReplyNotify.deliver = { h, p, s, t -> sendNotificationReply(h, p, s, t) }
+        ReplyNotify.flushQueued(app) { h, p, s, t -> sendNotificationReply(h, p, s, t) }
         Thread { MediaCache.sweep(app) }.start()   // drop received media older than 7 days
     }
 
     /** Inline reply from a notification: the text goes into chat [sid] of [profile] (queued when that chat is mid-turn). */
-    fun sendNotificationReply(profile: String, sid: String, text: String) {
-        val chat = c.chatFor(profile, sid)
+    fun sendNotificationReply(profile: String, sid: String, text: String) = sendNotificationReply("", profile, sid, text)
+
+    /** Reply from a notification of [hostId] (blank = the active host). */
+    fun sendNotificationReply(hostId: String, profile: String, sid: String, text: String) {
+        val chat = c.chatFor(hostId.ifBlank { c.activeHostId() }, profile, sid)
         if (chat.streaming) chat.queue.add(text) else c.msg.sendMessage(text, emptyList(), chat)
     }
 

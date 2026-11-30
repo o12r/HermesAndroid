@@ -45,7 +45,9 @@ data class ClarifyQ(val qid: String, val question: String, val choices: List<Str
 data class Clarify(val reqId: String, val questions: List<ClarifyQ>, val gen: Int? = null)  // gen != null: canonical prompt
 
 /** State of one conversation. Kept per chat so several can run at once and events never land in the wrong one. */
-class Chat(val profile: String, id: String?, title: String?) {
+class Chat(val profile: String, id: String?, title: String?,
+    /** Host this chat runs on: identity is (hostId, profile, id). "" = the active host at creation. */
+    var hostId: String = "") {
     /** Non-null for a page tab ("settings" / "pc"), not a conversation. */
     var page: String? = null
     var id by mutableStateOf(id)                 // stored session id (null until a new chat is created)

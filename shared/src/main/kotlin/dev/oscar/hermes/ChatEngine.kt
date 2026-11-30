@@ -29,6 +29,11 @@ interface EngineHost {
     fun sendMedia(c: Chat, rawText: String)
     fun adoptServerModel(c: Chat, info: JSONObject)
     suspend fun gateway(profile: String): GatewayWs
+    /** The host the active session belongs to (legacy single-host calls use it). */
+    val activeHostId: String
+    suspend fun gatewayOf(c: Chat): GatewayWs
+    suspend fun gatewayCallOf(c: Chat, method: String, params: JSONObject): JSONObject
+    fun relayFor(hostId: String): RelayClient
     suspend fun ensureLive(g: GatewayWs, c: Chat): String
     fun fail(e: Throwable)
     fun noteSent(text: String, atts: List<Attachment>)
@@ -36,7 +41,7 @@ interface EngineHost {
     fun saveReplyStat(sid: String, text: String, v: List<Float?>)
     suspend fun gatewayCall(profile: String, method: String, params: JSONObject): JSONObject
     /** Uploads the phone file at [path] like a picked attachment; null when it does not exist / cannot be read. */
-    suspend fun uploadFile(path: String): Attachment?
+    suspend fun uploadFile(path: String, hostId: String): Attachment?
 }
 
 /** Routes gateway events into chat state: streaming text, tools, approvals, sub-agent cards, background-process cards. */
@@ -74,9 +79,13 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
 
 
     /** Route an event to the chat whose live session it belongs to (any profile, on host.screen or not). */
-    fun onEvent(prof: String, type: String, sid: String, p: JSONObject) {
-        val c = if (sid.isEmpty()) (if (host.cur.profile == prof) host.cur else return)
-            else host.chats.find { it.profile == prof && (it.liveId == sid || it.id == sid) } ?: return
+    /** Legacy: event on the active host. */
+    fun onEvent(prof: String, type: String, sid: String, p: JSONObject) = onEvent(host.activeHostId, prof, type, sid, p)
+
+    /** Route an event to the chat of (hostId, profile) whose live session it belongs to. The same profile and session id on another host never matches. */
+    fun onEvent(hostId: String, prof: String, type: String, sid: String, p: JSONObject) {
+        val c = if (sid.isEmpty()) (if (host.cur.hostId == hostId && host.cur.profile == prof) host.cur else return)
+            else host.chats.find { it.hostId == hostId && it.profile == prof && (it.liveId == sid || it.id == sid) } ?: return
         val away = !platform.visible || c !== host.cur          // not looking at this chat
         val name = c.title ?: host.s(Str.chat)
         if (type == "tool.complete" || type == "message.complete") kickProcPoll(c)   // a command may have started a background process
@@ -186,7 +195,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val key = if (bg) "bg:" + p.str("task_id") else "sa:" + p.str("subagent_id").ifBlank { p.str("child_session_id") }.ifBlank { p.optInt("task_index", 0).toString() }
         val now = System.currentTimeMillis()
         val ro = taskChats.getOrPut(System.identityHashCode(c).toString() + key) {
-            Chat(c.profile, null, null).also { it.readOnly = true; it.loaded = true
+            Chat(c.profile, null, null, c.hostId).also { it.readOnly = true; it.loaded = true
                 it.title = host.s(if (bg) Str.task_background else Str.task_subagent) } }
         val goal = p.str("goal").ifBlank { p.str("preview") }
         var status = c.messages.firstOrNull { it.task?.key == key && it.task!!.chat === ro }?.task?.status ?: "running"
@@ -231,9 +240,9 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         scope.launch {
             val killed = runCatching {
                 if (t.kind == "proc") {
-                    withTimeout(8000) { host.gatewayCall(c.profile, "process.kill", JSONObject().put("session_id", sid).put("process_id", t.ref)) }.optString("status") == "killed"
+                    withTimeout(8000) { host.gatewayCallOf(c, "process.kill", JSONObject().put("session_id", sid).put("process_id", t.ref)) }.optString("status") == "killed"
                 } else {
-                    withTimeout(8000) { host.gatewayCall(c.profile, "subagent.interrupt", JSONObject().put("session_id", sid).put("subagent_id", t.ref)) }.optBoolean("found", false)
+                    withTimeout(8000) { host.gatewayCallOf(c, "subagent.interrupt", JSONObject().put("session_id", sid).put("subagent_id", t.ref)) }.optBoolean("found", false)
                 }
             }.getOrDefault(false)
             if (killed) markStopped(c, t)
@@ -265,20 +274,21 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
 
     /** One poll; true while any process of the session is still running. */
     private suspend fun pollProcs(c: Chat, sid: String): Boolean {
-        val r = withTimeout(8000) { host.gatewayCall(c.profile, "process.list", JSONObject().put("session_id", sid)) }
+        val r = withTimeout(8000) { host.gatewayCallOf(c, "process.list", JSONObject().put("session_id", sid)) }
         val arr = r.optJSONArray("processes") ?: return false
         val rows = (0 until arr.length()).map { arr.getJSONObject(it) }.filter { row ->
             row.str("status") == "running" || c.messages.any { it.task?.key == "proc:" + row.str("session_id") } }
         if (rows.isEmpty()) return false
-        val prog = fetchBgProgress(rows)
+        val prog = fetchBgProgress(c.hostId, rows)
         rows.forEach { applyProc(c, it, prog[it.str("session_id")]) }
         return rows.any { it.str("status") == "running" }
     }
 
-    private suspend fun fetchBgProgress(rows: List<JSONObject>): Map<String, JSONObject> = withContext(Dispatchers.IO) {
+    private suspend fun fetchBgProgress(hostId: String, rows: List<JSONObject>): Map<String, JSONObject> = withContext(Dispatchers.IO) {
+        val relay = host.relayFor(hostId)
         runCatching {
             val body = JSONObject().put("processes", JSONArray().also { a -> rows.forEach { a.put(it) } })
-            host.relay.http.newBuilder().callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build().newCall(host.relay.request("/bgtasks", body)).execute().use { r ->
+            relay.http.newBuilder().callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build().newCall(relay.request("/bgtasks", body)).execute().use { r ->
                 if (!r.isSuccessful) return@use emptyMap<String, JSONObject>()
                 val a = JSONObject(r.body!!.string()).optJSONArray("tasks") ?: JSONArray()
                 (0 until a.length()).map { a.getJSONObject(it) }.associateBy { it.str("id") }
@@ -291,7 +301,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val now = System.currentTimeMillis()
         val cmd = row.str("command").replace('\n', ' ').trim()
         val ro = taskChats.getOrPut(System.identityHashCode(c).toString() + key) {
-            Chat(c.profile, null, null).also { it.readOnly = true; it.loaded = true; it.title = cmd.take(40).ifBlank { pid } } }
+            Chat(c.profile, null, null, c.hostId).also { it.readOnly = true; it.loaded = true; it.title = cmd.take(40).ifBlank { pid } } }
         val old = c.messages.firstOrNull { it.task?.key == key && it.task!!.chat === ro }?.task
         val running = row.str("status") == "running"
         val failed = !running && !row.isNull("exit_code") && row.optInt("exit_code", 0) != 0
@@ -340,12 +350,12 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 // Missing files get a note and their line is sent as plain text.
                 val files = ArrayList<Attachment>(); val found = ArrayList<String>()
                 for (p in Internal.filePaths(text)) {
-                    val a = host.uploadFile(p)
+                    val a = host.uploadFile(p, c.hostId.ifEmpty { host.activeHostId })
                     if (a == null) c.messages.add(UiMsg("system", host.s(if (host.platform.hasAllFiles) Str.file_not_found else Str.file_not_found_all_files, p))) else { files += a; found += p }
                 }
                 val prompt = Internal.stripFiles(text, found)
                 val all = atts + files
-                val g = host.gateway(c.profile)
+                val g = host.gatewayOf(c)
                 try { submit(g, host.ensureLive(g, c), prompt, all, c) }
                 catch (e: CancellationException) { throw e
                 } catch (e: Exception) {
@@ -392,13 +402,13 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     fun answerApproval(choice: String) {
         val c = host.cur; val a = c.approval ?: return; c.approval = null; host.platform.clearAlerts(c.id, "approval")
         if (a.gen == null) { host.respond(a.reqId, JSONObject().put("choice", choice)); return }
-        scope.launch { runCatching { host.gateway(c.profile).call("approval.respond", JSONObject().put("session_id", c.liveId)
+        scope.launch { runCatching { host.gatewayOf(c).call("approval.respond", JSONObject().put("session_id", c.liveId)
             .put("execution_generation", a.gen).put("prompt_id", a.reqId).put("choice", choice)) }.onFailure { host.fail(it) } }
     }
     fun answerClarify(answers: Map<String, String>?) {
         val chat = host.cur; val c = chat.clarify ?: return; chat.clarify = null; host.platform.clearAlerts(chat.id, "clarify")
         if (c.gen != null) {
-            scope.launch { runCatching { host.gateway(chat.profile).call("clarify.respond", JSONObject().put("session_id", chat.liveId)
+            scope.launch { runCatching { host.gatewayOf(chat).call("clarify.respond", JSONObject().put("session_id", chat.liveId)
                 .put("execution_generation", c.gen).put("prompt_id", c.reqId).put("answer", answers?.values?.firstOrNull().orEmpty())) }
                 .onFailure { host.fail(it) } }
             return
@@ -419,7 +429,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         scope.launch {
             var generation by object { operator fun getValue(a: Any?, b: Any?) = c.generation; operator fun setValue(a: Any?, b: Any?, v: Int) { c.generation = v } }
             try {
-                val g = host.gateway(c.profile)
+                val g = host.gatewayOf(c)
                 val sid = c.liveId ?: host.ensureLive(g, c)
                 var r = runCatching { g.call("session.steer", JSONObject().put("session_id", sid).put("text", t).put("execution_generation", generation)) }
                 if (r.isFailure) {  // generation moved on: refresh once and retry
@@ -445,7 +455,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val sid = c.liveId ?: return
         scope.launch {
             var generation by object { operator fun getValue(a: Any?, b: Any?) = c.generation; operator fun setValue(a: Any?, b: Any?, v: Int) { c.generation = v } }
-            val g = runCatching { host.gateway(c.profile) }.getOrElse { host.fail(it); return@launch }
+            val g = runCatching { host.gatewayOf(c) }.getOrElse { host.fail(it); return@launch }
             val r = runCatching { g.call("session.interrupt", JSONObject().put("session_id", sid).put("execution_generation", generation)) }
             if (r.exceptionOrNull()?.message == "stale_generation") {
                 // Refresh the fence from a snapshot and retry once.

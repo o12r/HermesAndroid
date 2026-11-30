@@ -1,4 +1,4 @@
-﻿# Hermes Android tray app (runs as administrator). Starts and keeps running the phone relay,
+﻿# Hermes relay tray app (runs as administrator). Starts and keeps running the phone relay,
 # the Hermes gateway, the Tailscale daemon and the vdisplay host as its own children, and shows
 # a green/yellow/red icon. Started elevated by the "HermesAndroidTray" scheduled task (logon, highest);
 # the Start-menu / desktop shortcuts self-elevate through the same task. The Hermes_PhoneRelay
@@ -85,9 +85,30 @@ function New-BaseBitmap([int]$n) {
     $g.DrawString("H", $f, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF 0, (4.5 * $u), $n, (17 * $u)), $sf)
     $g.Dispose(); $bmp
 }
+# Relay icon (hermes-relay.ico, copied next to this script by install.ps1); the status dot is drawn on it.
+# Missing or unreadable file -> the drawn icon above, so the tray still starts.
+$RelayIco = Join-Path $Launch "hermes-relay.ico"
+function Get-RelayBitmap([int]$n) {
+    # The PNG entry closest to n (requests above 64 px take the 256 entry) (the .ico has 16-64 and 256; 128 takes 256). System.Drawing.Icon cannot decode the
+    # entries above 32 px here, so the PNG bytes are read straight from the .ico directory.
+    if (Test-Path $RelayIco) {
+        try {
+            $bytes = [IO.File]::ReadAllBytes($RelayIco); $cnt = [BitConverter]::ToUInt16($bytes, 4); $best = $null
+            for ($i = 0; $i -lt $cnt; $i++) {
+                $o = 6 + 16 * $i; $w = if ($bytes[$o] -eq 0) { 256 } else { [int]$bytes[$o] }
+                $t = if ($n -gt 64) { 256 } else { $n }
+                if ($null -eq $best -or [Math]::Abs($w - $t) -lt [Math]::Abs($best.w - $t)) {
+                    $best = @{ w = $w; sz = [int][BitConverter]::ToUInt32($bytes, $o + 8); off = [int][BitConverter]::ToUInt32($bytes, $o + 12) } }
+            }
+            $png = [byte[]]::new($best.sz); [Array]::Copy($bytes, $best.off, $png, 0, $best.sz)
+            return (New-Object System.Drawing.Bitmap -ArgumentList (New-Object IO.MemoryStream -ArgumentList (,$png)))
+        } catch {}
+    }
+    New-BaseBitmap $n
+}
 # Tray icon: the app icon plus a status dot (bottom-right) in the state colour, with a dark rim so it reads on any taskbar.
 function New-StatusIcon([System.Drawing.Color]$c) {
-    $bmp = New-BaseBitmap 32
+    $bmp = Get-RelayBitmap 32
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode = "AntiAlias"
     $g.FillEllipse([System.Drawing.Brushes]::Black, 15, 15, 17, 17)
     $g.FillEllipse((New-Object System.Drawing.SolidBrush $c), 17, 17, 13, 13)
@@ -113,9 +134,9 @@ function Write-AppIco([string]$path) {
     [IO.File]::WriteAllBytes($path, $o.ToArray())
 }
 try {
-    $Ico = Join-Path $Launch "hermes-tray.ico"; Write-AppIco $Ico
+    if (Test-Path $RelayIco) { $Ico = $RelayIco } else { $Ico = Join-Path $Launch "hermes-tray.ico"; Write-AppIco $Ico }
     $sh = New-Object -ComObject WScript.Shell
-    foreach ($l in (Join-Path ([Environment]::GetFolderPath("Programs")) "Hermes Android.lnk"), (Join-Path ([Environment]::GetFolderPath("Desktop")) "Hermes Android.lnk")) {
+    foreach ($l in (Join-Path ([Environment]::GetFolderPath("Programs")) "Hermes relay.lnk"), (Join-Path ([Environment]::GetFolderPath("Desktop")) "Hermes relay.lnk")) {
         if (Test-Path $l) { $s = $sh.CreateShortcut($l); if ($s.IconLocation -ne "$Ico,0") { $s.IconLocation = "$Ico,0"; $s.Save() } }
     }
 } catch {}
@@ -198,7 +219,7 @@ function Set-GwRetry {
     Write-GwLog "next attempt in $s s"
     if ($script:gwTries -ge 5 -and -not $script:gwFailToast) {
         $script:gwFailToast = $true
-        $toast.Show(8000, "Hermes Android", (T "Gateway could not be started after $($script:gwTries) attempts. See phone-relay.log." "Gateway 连续 $($script:gwTries) 次启动失败，请查看 phone-relay.log。"), "Warning")
+        $toast.Show(8000, "Hermes relay", (T "Gateway could not be started after $($script:gwTries) attempts. See phone-relay.log." "Gateway 连续 $($script:gwTries) 次启动失败，请查看 phone-relay.log。"), "Warning")
     }
 }
 # Called every second: collect a finished 'ensure'. Exit 0 is not readiness: Update-GatewayRecovery verifies it.
@@ -365,10 +386,10 @@ $tray = New-Object System.Windows.Forms.NotifyIcon
 $ToastId = "HermesAndroid.Tray"
 $ToastPng = Join-Path $Launch "hermes-tray.png"
 try {
-    $b = New-BaseBitmap 128; $b.Save($ToastPng, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+    $b = Get-RelayBitmap 128; $b.Save($ToastPng, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
     $rk = "HKCU:\Software\Classes\AppUserModelId\$ToastId"
     if (-not (Test-Path $rk)) { New-Item -Path $rk -Force | Out-Null }
-    Set-ItemProperty -Path $rk -Name DisplayName -Value "Hermes Android"
+    Set-ItemProperty -Path $rk -Name DisplayName -Value "Hermes relay"
     Set-ItemProperty -Path $rk -Name IconUri -Value $ToastPng
     Set-ItemProperty -Path $rk -Name IconBackgroundColor -Value "FF000000"
 } catch {}
@@ -386,17 +407,17 @@ $toast | Add-Member -MemberType ScriptMethod -Name Show -Value {
         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ToastId).Show($n)
     } catch { try { $tray.ShowBalloonTip($ms, $title, $text, $kind) } catch {} }
 }
-$tray.Icon = $Icons.warn; $tray.Text = "Hermes Android"; $tray.Visible = $true
+$tray.Icon = $Icons.warn; $tray.Text = "Hermes relay"; $tray.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miRelay = $menu.Items.Add("…"); $miGw = $menu.Items.Add("…")
 $PcVer = try { (Get-Content (Join-Path $Launch "pc-version.txt") -Raw -ErrorAction Stop).Trim() } catch { "" }
-$miVer = $menu.Items.Add("Hermes Android " + $(if ($PcVer) { $PcVer } else { "(" + (T "version unknown" "版本未知") + ")" }))
+$miVer = $menu.Items.Add("Hermes relay " + $(if ($PcVer) { $PcVer } else { "(" + (T "version unknown" "版本未知") + ")" }))
 foreach ($m in $miRelay, $miGw, $miVer) { $m.Enabled = $false }
 $miCl = New-Object System.Windows.Forms.ToolStripMenuItem "…"; [void]$menu.Items.Add($miCl)
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$menu.Items.Add((T "Restart relay" "重启中继")).add_Click({ Restart-Relay; $toast.Show(3000, "Hermes", (T "Restarting the relay…" "正在重启中继…"), "Info") })
+$menu.Items.Add((T "Restart relay" "重启中继")).add_Click({ Restart-Relay; $toast.Show(3000, "Hermes relay", (T "Restarting the relay…" "正在重启中继…"), "Info") })
 $menu.Items.Add((T "Restart gateway" "重启 Gateway")).add_Click({
-    $toast.Show(3000, "Hermes", (T "Restarting the gateway…" "正在重启 Gateway…"), "Info")
+    $toast.Show(3000, "Hermes relay", (T "Restarting the gateway…" "正在重启 Gateway…"), "Info")
     Restart-Gateway; $script:lastGw = Get-Date; $script:next = 8
 })
 $menu.Items.Add((T "Open log" "打开日志")).add_Click({ if (Test-Path $Log) { Start-Process notepad.exe $Log } })
@@ -405,17 +426,17 @@ $menu.Items.Add((T "Show pairing QR code" "显示配对二维码")).add_Click({
 $menu.Items.Add((T "Check for updates" "检查更新")).add_Click({
     $res = Join-Path $Launch "update-result.txt"
     Remove-Item $res -Force -ErrorAction SilentlyContinue
-    $toast.Show(3000, "Hermes", (T "Checking for updates…" "正在检查更新…"), "Info")
+    $toast.Show(3000, "Hermes relay", (T "Checking for updates…" "正在检查更新…"), "Info")
     Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$(Join-Path $Launch 'update-pc.ps1')`"" -WindowStyle Hidden
     $script:updTimer = New-Object System.Windows.Forms.Timer; $script:updTimer.Interval = 1500; $script:updTries = 0
     $script:updTimer.add_Tick({
         $script:updTries++
         if (Test-Path $res) {
             $script:updTimer.Stop(); $r = (Get-Content $res -Raw).Trim()
-            if ($r -like "updated*") { $toast.Show(10000, "Hermes", (T "Updated to $($r.Substring(8)). Restart the tray and the relay to apply." "已更新到 $($r.Substring(8))。请重启托盘和中继使其生效。"), "Info") }
-            elseif ($r -like "uptodate*") { $toast.Show(4000, "Hermes", (T "Already up to date ($($r.Substring(9)))." "已是最新版（$($r.Substring(9))）。"), "Info") }
-            else { $toast.Show(8000, "Hermes", (T "Update failed: " "更新失败：") + $r.Substring([Math]::Min(5, $r.Length)), "Warning") }
-        } elseif ($script:updTries -gt 240) { $script:updTimer.Stop(); $toast.Show(5000, "Hermes", (T "Update timed out." "更新超时。"), "Warning") }
+            if ($r -like "updated*") { $toast.Show(10000, "Hermes relay", (T "Updated to $($r.Substring(8)). Restart the tray and the relay to apply." "已更新到 $($r.Substring(8))。请重启托盘和中继使其生效。"), "Info") }
+            elseif ($r -like "uptodate*") { $toast.Show(4000, "Hermes relay", (T "Already up to date ($($r.Substring(9)))." "已是最新版（$($r.Substring(9))）。"), "Info") }
+            else { $toast.Show(8000, "Hermes relay", (T "Update failed: " "更新失败：") + $r.Substring([Math]::Min(5, $r.Length)), "Warning") }
+        } elseif ($script:updTries -gt 240) { $script:updTimer.Stop(); $toast.Show(5000, "Hermes relay", (T "Update timed out." "更新超时。"), "Warning") }
     })
     $script:updTimer.Start() })
 # ---- agent virtual screen (hermes-vdisplay.py; driver installed by install.ps1)
@@ -503,13 +524,13 @@ function Tick {
     if ((Test-Path $HsRes) -and (Get-Item $HsRes).LastWriteTime -gt $script:hsSeen) {
         $script:hsSeen = (Get-Item $HsRes).LastWriteTime
         $r = (Get-Content $HsRes -Raw).Trim()
-        if ($r -like "fail*") { $toast.Show(8000, "Hermes Android", (T "Mobile hotspot: " "移动热点：") + $r.Substring(5).Trim(), "Warning") }
-        else { $toast.Show(4000, "Hermes Android", (T "Mobile hotspot is on" "移动热点已开启"), "Info") }
+        if ($r -like "fail*") { $toast.Show(8000, "Hermes relay", (T "Mobile hotspot: " "移动热点：") + $r.Substring(5).Trim(), "Warning") }
+        else { $toast.Show(4000, "Hermes relay", (T "Mobile hotspot is on" "移动热点已开启"), "Info") }
     }
     if ((Test-Path $TsRes) -and (Get-Item $TsRes).LastWriteTime -gt $script:tsResSeen) {
         $script:tsResSeen = (Get-Item $TsRes).LastWriteTime
         $r = (Get-Content $TsRes -Raw).Trim()
-        if ($r -like "fail*") { $toast.Show(8000, "Hermes Android", (T "Tailscale reconnect: " "Tailscale 重连：") + $r.Substring(5).Trim(), "Warning") }
+        if ($r -like "fail*") { $toast.Show(8000, "Hermes relay", (T "Tailscale reconnect: " "Tailscale 重连：") + $r.Substring(5).Trim(), "Warning") }
         else { $script:next = 2 }    # connected: refresh the menu soon
     }
     foreach ($k in "relay", "gw", "ts") {
@@ -517,10 +538,10 @@ function Tick {
         # Notify only after 2 consecutive bad checks (ignores blips), and once when it recovers.
         if ($fails[$k] -eq 2 -and $state[$k] -eq "ok") {
             $state[$k] = $now[$k]
-            $toast.Show(5000, "Hermes Android", "$($names[$k]): $($word[$now[$k]])", "Warning")
+            $toast.Show(5000, "Hermes relay", "$($names[$k]): $($word[$now[$k]])", "Warning")
         } elseif ($now[$k] -eq "ok" -and $state[$k] -ne "ok") {
             $state[$k] = "ok"
-            $toast.Show(3000, "Hermes Android", "$($names[$k]): $($word.ok)", "Info")
+            $toast.Show(3000, "Hermes relay", "$($names[$k]): $($word.ok)", "Info")
         }
     }
     $miRelay.Text = "$($mark[$now.relay])  $($names.relay) :$Port  $($word[$now.relay])"
@@ -539,7 +560,7 @@ function Tick {
     } catch { $miCl.Text = (T "Clients: ?" "已连接客户端：?") }
     $worst = if ($now.relay -ne "ok" -or $now.gw -ne "ok") { "bad" } else { "ok" }   # Tailscale state is shown in the menu only
     $tray.Icon = $Icons[$worst]
-    $t = "Hermes Android · " + $(if ($worst -eq "ok") { $word.ok } else { ($names.Keys | Where-Object { $_ -ne "ts" -and $now[$_] -ne "ok" } | ForEach-Object { $names[$_] }) -join ", " })
+    $t = "Hermes relay · " + $(if ($worst -eq "ok") { $word.ok } else { ($names.Keys | Where-Object { $_ -ne "ts" -and $now[$_] -ne "ok" } | ForEach-Object { $names[$_] }) -join ", " })
     $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
 }
 

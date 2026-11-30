@@ -10,9 +10,23 @@ import java.util.concurrent.TimeUnit
 object PcRestart {
     enum class Target(val path: String) { GATEWAY("gateway"), RELAY("relay"), TRAY("tray") }
 
+    /** Whole-PC power: reboot or shutdown about 15 s after the relay answers (POST /pc/power/{path}). */
+    enum class PowerTarget(val path: String) { REBOOT("reboot"), SHUTDOWN("shutdown") }
+
     /** True when the relay accepted the request (2xx). Blocking: call from IO. */
-    fun request(http: OkHttpClient, base: String, key: String, target: Target): Boolean {
-        val req = Request.Builder().url(base.trimEnd('/') + "/pc/restart/" + target.path)
+    fun request(http: OkHttpClient, base: String, key: String, target: Target): Boolean =
+        post(http, base, key, "/pc/restart/" + target.path)
+
+    /** True when the relay accepted a reboot or shutdown. Blocking: call from IO. */
+    fun power(http: OkHttpClient, base: String, key: String, target: PowerTarget): Boolean =
+        post(http, base, key, "/pc/power/" + target.path)
+
+    /** True when the relay cancelled a pending reboot or shutdown (409 when none is pending). Blocking: call from IO. */
+    fun powerAbort(http: OkHttpClient, base: String, key: String): Boolean =
+        post(http, base, key, "/pc/power/abort")
+
+    private fun post(http: OkHttpClient, base: String, key: String, path: String): Boolean {
+        val req = Request.Builder().url(base.trimEnd('/') + path)
             .header("Authorization", "Bearer $key")
             .post("{}".toRequestBody("application/json".toMediaType()))
             .build()

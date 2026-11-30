@@ -22,7 +22,7 @@ class AndroidPlatform(private val app: Application, private val store: Store) : 
         if (session.isBlank() || !store.replyNotifyOn()) {
             Notify.alert(app, title, text, force = true, profile = profile, session = session, kind = "reply")
         } else {
-            ReplyNotify.post(app, profile, session, title, text)
+            ReplyNotify.post(app, store.activeHostId.orEmpty(), profile, session, title, text)
         }
     }
     override fun alert(title: String, text: String, force: Boolean, profile: String?, session: String?, kind: String) =
@@ -68,7 +68,7 @@ class AndroidPlatform(private val app: Application, private val store: Store) : 
     override fun keepAliveStop() { KeepAliveService.stop(app) }
     override fun is24h() = android.text.format.DateFormat.is24HourFormat(app.applicationContext)
     override val updater: Updater by lazy { UpdateManager(app) }
-    override suspend fun fetchInbox(name: String, key: String, progress: (Int) -> Unit): String = Inbox.fetchToCache(app, store, name, key, progress).toString()
+    override suspend fun fetchInbox(name: String, key: String, hostId: String, progress: (Int) -> Unit): String = Inbox.fetchToCache(app, store, name, key, hostId, progress).toString()
     override fun saveFromCache(uri: String, name: String): String =
         saveToDownloads(MediaCache.fileOf(app, uri) ?: throw ApiException("The file is no longer in the app cache"), name)
     override fun saveToDownloads(file: File, name: String): String {

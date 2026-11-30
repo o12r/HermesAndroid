@@ -450,6 +450,8 @@ async def vdisplay_op(req: web.Request):
     if re.fullmatch(r"[\w.:-]{1,160}", sid):          # each phone chat drives its own session's agent screen
         env["HERMES_VDISPLAY_SESSION"] = sid
     disp = str((body or {}).get("display") or "")
+    if req.match_info["op"] in ("dim", "undim") and disp:   # monitor power is global (SC_MONITORPOWER): no per-screen target
+        return web.json_response({"ok": False, "error": "dim_is_global"}, status=400)
     if args[0] == "screen" and re.fullmatch(r"\\\\\.\\DISPLAY\d{1,3}", disp):   # per-screen screen off/on
         args = args + [disp]
     py = Path(sys.executable).with_name("python.exe")
@@ -1932,6 +1934,55 @@ async def pc_restart(req: web.Request):
     return web.json_response({"ok": True, "restart": what})
 
 
+# ---- PC power from the phone: POST /pc/power/{reboot|shutdown|abort} (Bearer, no body) ------------------------------
+# reboot / shutdown answer {"ok": true, "in_s": 15}; the PC then goes down 15 s later via a detached shutdown.exe call
+# with /t 15. abort runs shutdown.exe with /a to cancel a pending reboot or shutdown. Both share the restart cooldown.
+POWER_DELAY_S = 15
+_POWER_FLAGS = {"reboot": "/r", "shutdown": "/s"}
+_SHUTDOWN_EXE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
+
+
+def _power_spawn(argv: list) -> None:
+    """Starts [argv] (shutdown.exe) detached and windowless. Dry run (RESTART_DRY_RUN) starts nothing."""
+    if not RESTART_DRY_RUN:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | NO_WINDOW)
+
+
+async def pc_power(req: web.Request):
+    """POST /pc/power/{what}, what = reboot | shutdown | abort: Bearer required, no body. Answers first, then acts."""
+    if not _authed(req):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    what = req.match_info.get("what", "")
+    if what == "abort":
+        if RESTART_DRY_RUN:
+            return web.json_response({"ok": True, "dry_run": True})
+        try:
+            done = await asyncio.to_thread(subprocess.run, [_SHUTDOWN_EXE, "/a"], stdin=subprocess.DEVNULL,
+                                           capture_output=True, timeout=10, creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("power abort: cancel not run: %s", e)
+            return web.json_response({"ok": False, "error": "abort not run"}, status=500)
+        log.info("phone power abort -> rc %s", done.returncode)
+        if done.returncode != 0:
+            return web.json_response({"ok": False, "error": "nothing to cancel", "rc": done.returncode}, status=409)
+        return web.json_response({"ok": True})
+    if what not in _POWER_FLAGS:
+        return web.json_response({"ok": False, "error": "unknown target"}, status=404)
+    key = "power:" + what
+    now = time.monotonic()
+    if now - _RESTART_LAST.get(key, -1e9) < RESTART_COOLDOWN:
+        return web.json_response({"ok": False, "error": "already requested"}, status=409)
+    _RESTART_LAST[key] = now
+    try:
+        _power_spawn([_SHUTDOWN_EXE, _POWER_FLAGS[what], "/t", str(POWER_DELAY_S)])
+    except OSError as e:
+        log.warning("power %s: not started: %s", what, e)
+        return web.json_response({"ok": False, "error": "power command not started"}, status=500)
+    log.info("phone power requested: %s in %s s", what, POWER_DELAY_S)
+    return web.json_response({"ok": True, "in_s": POWER_DELAY_S})
+
+
 async def _watchdog(app):
     """After hibernate/resume the Tailscale socket can go dead while the process lives on.
     Probe our own /health every 60 s; after 3 straight failures exit, so the scheduled
@@ -3037,6 +3088,7 @@ def main():
     app.router.add_get("/pc/power/history", pc_power_history)
     app.router.add_get("/lan", lan_info)
     app.router.add_post("/pc/restart/{what}", pc_restart)
+    app.router.add_post("/pc/power/{what}", pc_power)
     app.router.add_post("/bgtasks", bgtasks)
     app.router.add_get("/dash/{tail:.*}", dash_proxy)
     app.router.add_put("/dash/{tail:.*}", dash_write)
@@ -3085,6 +3137,7 @@ def main():
             app.router.add_get("/pc/power/history", pc_power_history)
             app.router.add_get("/lan", lan_info)
             app.router.add_post("/pc/restart/{what}", pc_restart)
+            app.router.add_post("/pc/power/{what}", pc_power)
             app.router.add_post("/bgtasks", bgtasks)
             app.router.add_get("/dash/{tail:.*}", dash_proxy)
             app.router.add_put("/dash/{tail:.*}", dash_write)

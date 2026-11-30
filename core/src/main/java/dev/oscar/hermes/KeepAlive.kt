@@ -133,14 +133,15 @@ object Notify {
         nm.createNotificationChannel(NotificationChannel(CH_SUBAGENTS, c.getString(R.string.ch_subagents), NotificationManager.IMPORTANCE_DEFAULT))
     }
 
+    const val EXTRA_HOST = "open_host"
     const val EXTRA_PROFILE = "open_profile"
     const val EXTRA_SESSION = "open_session"
 
     /** Tap opens the app; with [profile]/[session] it jumps straight to that chat. */
-    fun openApp(ctx: Context, profile: String? = null, session: String? = null): PendingIntent = PendingIntent.getActivity(ctx,
+    fun openApp(ctx: Context, hostId: String? = null, profile: String? = null, session: String? = null): PendingIntent = PendingIntent.getActivity(ctx,
         session?.hashCode() ?: 0,      // one PendingIntent per chat, so extras don't overwrite each other
         Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            .apply { if (session != null) putExtra(EXTRA_PROFILE, profile).putExtra(EXTRA_SESSION, session) },
+            .apply { if (session != null) { if (hostId != null) putExtra(EXTRA_HOST, hostId); putExtra(EXTRA_PROFILE, profile).putExtra(EXTRA_SESSION, session) } },
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
     /** [force]: also while the app is open (the event is for a chat that isn't on screen). */
@@ -157,7 +158,7 @@ object Notify {
         if (visible && !force) return
         channels(ctx)
         val channel = if (kind == "approval" || kind == "clarify") CH_APPROVALS else CH_ALERTS
-        alertWith(ctx, title, text, openApp(ctx, profile, session), session?.let { "$it|$kind" }, channel)
+        alertWith(ctx, title, text, openApp(ctx, null, profile, session), session?.let { "$it|$kind" }, channel)
     }
 
     private fun alertWith(ctx: Context, title: String, text: String, tap: PendingIntent, key: String? = null, channel: String = CH_ALERTS) {

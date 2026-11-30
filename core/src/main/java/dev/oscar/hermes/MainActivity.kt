@@ -92,8 +92,11 @@ class MainActivity : ComponentActivity() {
 
     /** Launcher shortcut "New chat": bumps a counter that the composed UI turns into vm.c.msg.newChat(). */
     private var newChatTick by mutableIntStateOf(0)
+    /** Host for the requested chat (Notify.EXTRA_HOST); blank = the active host. Read by the composed effect below. */
+    private var newChatHost = ""
     private fun handleNewChat(intent: android.content.Intent?) {
         if (intent?.action != ACTION_NEW_CHAT) return
+        newChatHost = intent.getStringExtra(Notify.EXTRA_HOST).orEmpty()
         newChatTick++
         setIntent(android.content.Intent())   // handle once, not again on recreate()
     }
@@ -101,7 +104,7 @@ class MainActivity : ComponentActivity() {
     /** Notification tap: jump to the chat that needs an answer. */
     private fun handleOpen(intent: android.content.Intent?) {
         val id = intent?.getStringExtra(Notify.EXTRA_SESSION) ?: return
-        vm.c.msg.openFromNotification(intent.getStringExtra(Notify.EXTRA_PROFILE), id)
+        vm.c.msg.openFromNotification(intent.getStringExtra(Notify.EXTRA_HOST), intent.getStringExtra(Notify.EXTRA_PROFILE), id)
         intent.removeExtra(Notify.EXTRA_SESSION)
     }
 
@@ -116,8 +119,12 @@ class MainActivity : ComponentActivity() {
         if (u.scheme != "hermes" || u.host != "pair") return
         val url = u.getQueryParameter("url").orEmpty(); val key = u.getQueryParameter("key").orEmpty()
         if (url.isBlank() || key.isBlank()) return
-        if (vm.c.conn.requestPair(url, u.getQueryParameter("lan").orEmpty(), key))   // else PairConfirm asks first
-            android.widget.Toast.makeText(this, getString(R.string.paired), android.widget.Toast.LENGTH_LONG).show()
+        vm.c.conn.notice = null
+        if (vm.c.conn.requestPair(url, u.getQueryParameter("lan").orEmpty(), key)) {   // else PairConfirm asks first
+            val merged = vm.c.conn.notice == "host_pair_auto_merged"
+            vm.c.conn.notice = null
+            android.widget.Toast.makeText(this, getString(if (merged) R.string.host_pair_auto_merged else R.string.paired), android.widget.Toast.LENGTH_LONG).show()
+        }
         setIntent(android.content.Intent())   // don't re-apply on rotation
     }
 
@@ -137,7 +144,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val ctx = LocalContext.current
             val sysDark = isSystemInDarkTheme()
-            LaunchedEffect(newChatTick) { if (newChatTick > 0) vm.c.msg.newChat() }
+            LaunchedEffect(newChatTick) { if (newChatTick > 0) vm.c.msg.newChat(newChatHost) }
             val scheme = when (vm.c.theme) {
                 "light" -> dynamicLightColorScheme(ctx)
                 "dark" -> darkGray(dynamicDarkColorScheme(ctx))

@@ -68,31 +68,34 @@ import java.util.Locale
 fun AdminScreen(vm: ChatViewModel) {
     val f = vm.c.features.filterIsInstance<AdminFeature>().firstOrNull() ?: return
     var section by rememberSaveable { mutableStateOf("skills") }
-    var usageSel by rememberSaveable { mutableStateOf(ADMIN_ALL_PROFILES) }
     var logFile by rememberSaveable { mutableStateOf("agent") }
     var picked by remember { mutableStateOf<ToggleTarget?>(null) }
-    val prof = vm.c.profile
-    val usageProfile = if (usageSel == ADMIN_CURRENT_PROFILE) prof else usageSel
+    // The page shows one host; its profiles are the host's own. No profile is global or special.
+    val hid = vm.c.activeHostId()
+    LaunchedEffect(hid) { vm.c.skp.resetForHost() }
+    val profiles = f.profilesOf(hid).ifEmpty { listOf("default") }
+    // Picked here and remembered per host; the first open starts on ALL profiles. A stale pick falls back to the first profile.
+    var prof by rememberSaveable(hid) { mutableStateOf(f.defaultProfile(hid)) }
+    // ADMIN_ALL_PROFILES is a view: sections merge every profile and each row acts on its own profile.
+    val shown = if (prof == ADMIN_ALL_PROFILES || prof in profiles) prof else profiles.first()
     Column(Modifier.fillMaxSize()) {
         HermesTopBar(vm, title = { Text(stringResource(R.string.admin), maxLines = 1, style = MaterialTheme.typography.titleMedium) },
             nav = { IconButton(onClick = { vm.c.leavePage() }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } },
             onRefresh = { f.refresh() })
         ChatTabs(vm, onList = true)
-        Text(stringResource(R.string.admin_profile_line, prof), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 4.dp))
+        HostNameLine(vm)
+        ProfileChips(profiles, shown) { prof = it; f.rememberProfile(hid, it) }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             SECTIONS.forEach { (id, label) ->
                 FilterChip(selected = section == id, onClick = { section = id }, label = { Text(stringResource(label)) })
             }
         }
-        if (section == "usage") ProfileChips(vm.c.conn.orderedProfiles.map { it.first }.ifEmpty { listOf(prof) }, prof, usageSel) { usageSel = it }
         if (section == "logs") LogFileChips(logFile) { logFile = it }
-        if (section == "skills") Box(Modifier.weight(1f).fillMaxWidth()) { SkillsManage(vm, f, prof) }
-        else if (section == "plugins") Box(Modifier.weight(1f).fillMaxWidth()) { PluginsSection(vm, prof) }
-        else Loaded(f, dashPath(section, logFile), if (section == "usage") usageProfile else prof) { r -> when (section) {
+        if (section == "skills") Box(Modifier.weight(1f).fillMaxWidth()) { SkillsManage(vm, f, shown) }
+        else if (section == "plugins") Box(Modifier.weight(1f).fillMaxWidth()) { PluginsSection(vm, f, shown, profiles) }
+        else Loaded(f, dashPath(section, logFile), shown) { r -> when (section) {
             "memory" -> MemoryView(r.obj())
             "tools" -> ToolsetsList(r.arr()) { picked = ToggleTarget(false, it) }
             "cron" -> CronList(r.obj())
@@ -102,7 +105,7 @@ fun AdminScreen(vm: ChatViewModel) {
             else -> UsageView(r.obj())
         } }
     }
-    picked?.let { t -> ToggleDialog(f, t, vm.c.conn.orderedProfiles.map { it.first }.ifEmpty { listOf(prof) }) { picked = null } }
+    picked?.let { t -> ToggleDialog(f, hid, t, profiles) { picked = null } }
 }
 
 private val SECTIONS: List<Pair<String, Int>> = listOf(
@@ -129,16 +132,15 @@ private fun LogFileChips(selected: String, onPick: (String) -> Unit) {
     }
 }
 
-/** Usage profile selector: All profiles first (default, aggregated), then each profile. */
+/** Profile selector of the page: "All profiles" first, then one chip per profile of the host. */
 @Composable
-private fun ProfileChips(names: List<String>, current: String, selected: String, onPick: (String) -> Unit) {
+private fun ProfileChips(names: List<String>, selected: String, onPick: (String) -> Unit) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         FilterChip(selected = selected == ADMIN_ALL_PROFILES, onClick = { onPick(ADMIN_ALL_PROFILES) },
             label = { Text(stringResource(R.string.admin_profile_all)) })
         names.forEach { p ->
-            FilterChip(selected = selected == p || (selected == ADMIN_CURRENT_PROFILE && p == current),
-                onClick = { onPick(p) }, label = { Text(p) })
+            FilterChip(selected = selected == p, onClick = { onPick(p) }, label = { Text(p) })
         }
     }
 }
@@ -158,8 +160,10 @@ internal fun dashPath(section: String, logFile: String = "agent"): String = when
 @Composable
 internal fun Loaded(f: AdminFeature, path: String, profile: String, content: @Composable (AdminResp) -> Unit) {
     val scope = rememberCoroutineScope()
-    LaunchedEffect(path, profile, f.reloadKey) { f.load(path, profile) }
-    val r = f.data[f.key(path, profile)]
+    // Keyed by the active host too: switching host refetches (the cache key carries the host, so no stale data shows).
+    val hid = f.hub.activeHostId()
+    LaunchedEffect(path, profile, f.reloadKey, hid) { f.load(path, profile, hid) }
+    val r = f.data[f.key(path, profile, hid)]
     val body = r?.body?.trimStart().orEmpty()
     when {
         r == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -176,10 +180,14 @@ internal fun Loaded(f: AdminFeature, path: String, profile: String, content: @Co
                 else stringResource(R.string.admin_error, r.error.ifBlank { "HTTP ${r.code}" }),
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(bottom = 12.dp))
-            Button(onClick = { scope.launch { f.load(path, profile, force = true) } }) { Text(stringResource(R.string.admin_retry)) }
+            Button(onClick = { scope.launch { f.load(path, profile, hid, force = true) } }) { Text(stringResource(R.string.admin_retry)) }
         }
         body.isEmpty() || (body[0] != '{' && body[0] != '[') -> EmptyBox()
-        else -> content(r)
+        else -> Column(Modifier.fillMaxSize()) {
+            // All profiles: name the profiles that could not be read (their cached answer, if any, is already merged in).
+            if (profile == ADMIN_ALL_PROFILES && r.error.isNotBlank()) Muted(stringResource(R.string.admin_skipped, r.error), 2)
+            Box(Modifier.weight(1f).fillMaxWidth()) { content(r) }
+        }
     }
 }
 
@@ -225,7 +233,7 @@ internal fun SkillsList(a: JSONArray, onPick: (JSONObject) -> Unit) {
                     style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
             }
-            items(list, key = { "skill:" + it.optString("name") }) { s -> SkillRow(s, onPick) }
+            items(list, key = { "skill:" + it.text("profile") + ":" + it.optString("name") }) { s -> SkillRow(s, onPick) }
         }
     }
 }
@@ -245,6 +253,7 @@ private fun SkillRow(s: JSONObject, onPick: (JSONObject) -> Unit) {
             val d = s.optString("description")
             if (d.isNotBlank()) Muted(d)
             val meta = buildList {
+                s.text("profile").takeIf { it.isNotBlank() }?.let { add(it) }
                 s.optString("provenance").takeIf { it.isNotBlank() }?.let { add(it) }
                 val used = s.optInt("usage", 0)
                 if (used > 0) add(stringResource(R.string.admin_used_n, used))
@@ -267,14 +276,14 @@ private data class ProfileToggle(
 
 /** Detail of one skill / toolset with a Switch per profile; every change asks first, then PUTs it to the PC. */
 @Composable
-internal fun ToggleDialog(f: AdminFeature, target: ToggleTarget, profiles: List<String>, onDismiss: () -> Unit) {
+internal fun ToggleDialog(f: AdminFeature, hid: String, target: ToggleTarget, profiles: List<String>, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     val name = target.item.text("name")
     val label = target.item.text("label").ifBlank { name }
     val path = if (target.isSkill) "skills" else "tools/toolsets"
     val states = remember(name) {
         mutableStateMapOf<String, ProfileToggle>().also { m ->
-            profiles.forEach { p -> m[p] = f.cachedStates(path, p)?.let { c -> c[name]?.let { ProfileToggle(loading = false, enabled = it) } ?: ProfileToggle(loading = false, missing = true) } ?: ProfileToggle() }
+            profiles.forEach { p -> m[p] = f.cachedStates(path, p, hid)?.let { c -> c[name]?.let { ProfileToggle(loading = false, enabled = it) } ?: ProfileToggle(loading = false, missing = true) } ?: ProfileToggle() }
         }
     }
     var pending by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -282,7 +291,7 @@ internal fun ToggleDialog(f: AdminFeature, target: ToggleTarget, profiles: List<
         coroutineScope {
             profiles.forEach { p ->
                 launch {
-                    val (m, r) = f.fetchStates(path, p)
+                    val (m, r) = f.fetchStates(path, p, hid)
                     val cur = states[p]
                     if (cur?.busy == true) return@launch
                     states[p] = when {
@@ -301,7 +310,7 @@ internal fun ToggleDialog(f: AdminFeature, target: ToggleTarget, profiles: List<
             coroutineScope {
                 targets.forEach { p ->
                     launch {
-                        val r = f.setEnabled(target.isSkill, name, p, want, reload = false)
+                        val r = f.setEnabled(target.isSkill, name, p, want, hid, reload = false)
                         val now = states[p] ?: ProfileToggle(loading = false)
                         states[p] = now.copy(busy = false, enabled = if (r.ok) want else now.enabled,
                             toggleError = if (r.ok) "" else r.error.ifBlank { "HTTP ${r.code}" })
@@ -316,7 +325,7 @@ internal fun ToggleDialog(f: AdminFeature, target: ToggleTarget, profiles: List<
         val cur = states[p] ?: ProfileToggle(loading = false)
         states[p] = cur.copy(busy = true, toggleError = "")
         scope.launch {
-            val r = f.setEnabled(target.isSkill, name, p, want)
+            val r = f.setEnabled(target.isSkill, name, p, want, hid)
             val now = states[p] ?: cur
             states[p] = now.copy(busy = false, enabled = if (r.ok) want else now.enabled,
                 toggleError = if (r.ok) "" else r.error.ifBlank { "HTTP ${r.code}" })
@@ -393,7 +402,7 @@ private fun MemoryView(o: JSONObject) {
             Muted(if (active.isBlank()) stringResource(R.string.admin_none_active)
             else stringResource(R.string.admin_active_provider, active), maxLines = 2)
         }
-        items(providers, key = { "prov:" + it.optString("name") }) { p -> ProviderRow(p) }
+        items(providers, key = { "prov:" + it.text("profile") + ":" + it.optString("name") }) { p -> ProviderRow(p) }
         item { SectionTitle(stringResource(R.string.admin_builtin_files)) }
         val names = files.keys().asSequence().toList()
         if (names.isEmpty()) item { Muted(stringResource(R.string.admin_empty), 1) }
@@ -417,7 +426,7 @@ private fun ProviderRow(p: JSONObject) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(p.optString("name"), style = MaterialTheme.typography.titleSmall,
+                Text(p.optString("name") + profileTag(p), style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Flag(if (available) stringResource(R.string.admin_available) else stringResource(R.string.admin_unavailable),
                     if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
@@ -440,7 +449,7 @@ private fun ToolsetsList(a: JSONArray, onPick: (JSONObject) -> Unit) {
     val list = remember(a) { (0 until a.length()).mapNotNull { a.optJSONObject(it) } }
     if (list.isEmpty()) { EmptyBox(); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(list, key = { "toolset:" + it.optString("name") }) { o ->
+        items(list, key = { "toolset:" + it.text("profile") + ":" + it.optString("name") }) { o ->
             val enabled = o.optBoolean("enabled")
             val available = o.optBoolean("available")
             val configured = o.optBoolean("configured")
@@ -458,7 +467,7 @@ private fun ToolsetsList(a: JSONArray, onPick: (JSONObject) -> Unit) {
                             if (configured) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(o.optString("name") + " · " + o.optString("platform_label", o.optString("platform")),
+                        Text(o.optString("name") + " · " + o.optString("platform_label", o.optString("platform")) + profileTag(o),
                             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.weight(1f))
@@ -513,9 +522,6 @@ private fun UsageView(o: JSONObject) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Muted(stringResource(R.string.admin_period, o.optInt("period_days", 30)), 1)
-        o.optJSONArray("skipped")?.takeIf { it.length() > 0 }?.let { sk ->
-            Muted(stringResource(R.string.admin_skipped, (0 until sk.length()).joinToString(", ") { sk.optString(it) }), 2)
-        }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SectionTitle(stringResource(R.string.admin_totals))
@@ -611,6 +617,9 @@ private fun num(n: Long): String = when {
 
 private fun cost(d: Double): String = "$" + String.format(Locale.US, "%.3f", d)
 
+/** " · <profile>" suffix for an item of the ALL view (empty for single-profile data). */
+internal fun profileTag(o: JSONObject): String = o.text("profile").takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+
 /** optString that yields "" for JSON null (optString would give the text "null"). */
 internal fun JSONObject.text(k: String): String = if (isNull(k)) "" else optString(k)
 
@@ -658,7 +667,7 @@ private fun EnvList(o: JSONObject) {
     if (list.isEmpty()) { EmptyBox(); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         item { Muted(stringResource(R.string.admin_env_hidden), 2) }
-        items(list, key = { "env:" + it.text("name") }) { v ->
+        items(list, key = { "env:" + it.text("profile") + ":" + it.text("name") }) { v ->
             val set = v.optBoolean("is_set")
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -669,6 +678,7 @@ private fun EnvList(o: JSONObject) {
                             if (set) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
                     }
                     val label = v.text("provider_label").ifBlank { v.text("category") }
+                        .let { l -> listOf(l, v.text("profile")).filter { it.isNotBlank() }.joinToString(" · ") }
                     if (label.isNotBlank()) Text(label, style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     val d = v.text("description")
@@ -686,7 +696,7 @@ private fun McpList(o: JSONObject) {
     val list = remember(o) { o.objects("servers") }
     if (list.isEmpty()) { EmptyBox(); return }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(list, key = { "mcp:" + it.text("name") }) { s ->
+        items(list, key = { "mcp:" + it.text("profile") + ":" + it.text("name") }) { s ->
             val enabled = s.optBoolean("enabled")
             val tools = s.optJSONArray("tools")?.let { t -> (0 until t.length()).map { t.optString(it) } }
             Card(Modifier.fillMaxWidth()) {
@@ -698,6 +708,7 @@ private fun McpList(o: JSONObject) {
                             if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
                     }
                     val meta = buildList {
+                        s.text("profile").takeIf { it.isNotBlank() }?.let { add(it) }
                         s.text("transport").takeIf { it.isNotBlank() }?.let { add(stringResource(R.string.admin_mcp_transport, it)) }
                         s.text("source").takeIf { it.isNotBlank() }?.let { add(stringResource(R.string.admin_mcp_source, it)) }
                         s.text("auth").takeIf { it.isNotBlank() }?.let { add(it) }

@@ -87,7 +87,7 @@ hermes gateway ensure   # 启动或修复网关（安装程序也会调用）
 | 3 | 把中继复制到 `%LOCALAPPDATA%\hermes\launchers\`，注册计划任务 `Hermes_PhoneRelay`，启动中继并检查 `/health`。 |
 | 4 | 查找本地 APK（`-Apk` 或调试构建）用于 adb 安装。手机从 GitHub 获取更新，不经过这台电脑。 |
 | 5 | 把技能 `hermes-android` 和 `hermes-agent-screen` 安装到你选择的 profile（弹出选择窗口，或在控制台提问）。 |
-| 6 | 安装**托盘**程序（通过它自己的计划任务以管理员身份运行），并创建开始菜单和桌面快捷方式。 |
+| 6 | 安装 **Hermes relay** 托盘程序（通过它自己的计划任务以管理员身份运行），并创建开始菜单和桌面快捷方式。 |
 | 7 | 通过一次 UAC 提示安装**虚拟显示器驱动**（SudoVDA），除非已经装好。见下方说明。 |
 | 8 | 配对手机：如果通过 USB 连接了手机就走 USB，否则打开一个带两个二维码的页面。 |
 

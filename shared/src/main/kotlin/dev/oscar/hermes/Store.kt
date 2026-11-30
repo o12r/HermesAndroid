@@ -85,6 +85,34 @@ interface Store {
     fun upsertSessionFile(id: String, name: String, uri: String, at: Long = 0L)
     fun inboxSeen(key: String): Boolean
     fun markInboxSeen(key: String)
+    /** Outbox entries already handled on one host (hostId "" = active host). Default: the global set. */
+    fun inboxSeen(hostId: String, key: String): Boolean = inboxSeen(key)
+    fun markInboxSeen(hostId: String, key: String) = markInboxSeen(key)
+    // ---- multi-host (hosts own addresses + one API key; per-host caches) ----
+    /** All hosts as JSON (Host.listToJson, keys included). The store encrypts them at rest; invalid JSON on set is ignored. */
+    var hostsJson: String
+    /** Host selected for the per-host screens; unknown or unset = first host. */
+    var activeHostId: String?
+    /** Per-host session list + project tree JSON (see snap/ctxCache for the legacy first-host shims). */
+    fun snap(hostId: String, profile: String): String?
+    fun setSnap(hostId: String, profile: String, json: String)
+    fun ctxCache(hostId: String, profile: String): String?
+    fun setCtxCache(hostId: String, profile: String, json: String)
+    fun profileOrder(hostId: String): List<String>
+    fun setProfileOrder(hostId: String, v: List<String>)
+    fun profileCache(hostId: String): List<Pair<String, String>>
+    fun setProfileCache(hostId: String, v: List<Pair<String, String>>)
+    /** Pinned sessions of one host as "profile<TAB>session id" keys, in pin order. */
+    fun pinnedSessionKeys(hostId: String): List<String>
+    fun setPinnedSessionKeys(hostId: String, keys: List<String>)
+    /** Pinned sessions of every host, in pin order. */
+    fun pinnedSessions(): List<SessionRef>
+    fun setPinnedSessions(v: List<SessionRef>)
+    /** The address of a host that answered last (transient, not persisted). */
+    fun activeAddress(hostId: String): String?
+    fun setActiveAddress(hostId: String, url: String?)
+    /** Drops every stored cache, pin and transient address of a removed host. */
+    fun forgetHost(hostId: String)
     companion object {
         val EFFORTS = listOf("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
         /** Event kinds with their own push switch (reply done, approval/clarify, cron done, sub-agent done/failed). */

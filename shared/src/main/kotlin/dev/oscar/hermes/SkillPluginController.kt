@@ -76,25 +76,33 @@ class SkillPluginController(val hub: ChatController) {
     var pluginDetailError by mutableStateOf<String?>(null)
         private set
 
-    private fun url(path: String, query: Map<String, String>): String {
+    /** Host the lists below belong to; the screens call [resetForHost] when the active host changes. */
+    private fun url(path: String, query: Map<String, String>, hostId: String): String {
         val qs = query.filterValues { it.isNotEmpty() }.entries.joinToString("&") { (k, v) ->
             k + "=" + URLEncoder.encode(v, "UTF-8") }
-        val base = hub.store.relayBase().trimEnd('/') + "/admin/" + path
+        val base = hub.relayBaseOf(hostId).trimEnd('/') + "/admin/" + path
         return if (qs.isEmpty()) base else "$base?$qs"
     }
 
-    /** GET /admin/<path>; throws [ApiException] with the relay's error text on a non-2xx answer. */
-    private suspend fun get(path: String, query: Map<String, String>): JSONObject = withContext(Dispatchers.IO) {
-        val key = hub.store.apiKey ?: throw ApiException(hub.s(Str.err_set_key))
-        hub.relayHttp.newCall(Request.Builder().url(url(path, query)).header("Authorization", "Bearer $key").build())
+    /** Drops the lists and details of the previous host (call when the active host changes). */
+    fun resetForHost() {
+        hubSkills = null; hubSkillsError = null; catalogPlugins = null; catalogError = null
+        plugins = null; pluginsError = null; skillDetail = null; skillDetailError = null; skillFile = null
+        pluginDetail = null; pluginDetailError = null
+    }
+
+    /** GET /admin/<path> of [hostId] (default: the active host); throws [ApiException] with the relay's error text on a non-2xx answer. */
+    private suspend fun get(path: String, query: Map<String, String>, hostId: String): JSONObject = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: throw ApiException(hub.s(Str.err_set_key))
+        hub.relayFor(hostId).http.newCall(Request.Builder().url(url(path, query, hostId)).header("Authorization", "Bearer $key").build())
             .execute().use { r -> parse(r.code, r.body?.string().orEmpty()) }
     }
 
-    /** POST /admin/<path> with a JSON body; [timeoutS] covers a slow install on the PC. */
-    private suspend fun post(path: String, body: JSONObject, timeoutS: Long): JSONObject = withContext(Dispatchers.IO) {
-        val key = hub.store.apiKey ?: throw ApiException(hub.s(Str.err_set_key))
-        val client = hub.relayHttp.newBuilder().readTimeout(timeoutS + 30, TimeUnit.SECONDS).build()
-        val req = Request.Builder().url(url(path, emptyMap())).header("Authorization", "Bearer $key")
+    /** POST /admin/<path> of [hostId] with a JSON body; [timeoutS] covers a slow install on the PC. */
+    private suspend fun post(path: String, body: JSONObject, timeoutS: Long, hostId: String): JSONObject = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: throw ApiException(hub.s(Str.err_set_key))
+        val client = hub.relayFor(hostId).http.newBuilder().readTimeout(timeoutS + 30, TimeUnit.SECONDS).build()
+        val req = Request.Builder().url(url(path, emptyMap(), hostId)).header("Authorization", "Bearer $key")
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         client.newCall(req).execute().use { r -> parse(r.code, r.body?.string().orEmpty()) }
     }
@@ -110,31 +118,31 @@ class SkillPluginController(val hub: ChatController) {
 
     // ---------- skills ----------
 
-    /** Searches the skill hubs the PC's Hermes is configured with ([source]: "all" or one registry). */
-    suspend fun searchSkills(q: String, profile: String, source: String = "all") {
+    /** Searches the skill hubs the PC's Hermes of [hostId] is configured with ([source]: "all" or one registry). */
+    suspend fun searchSkills(hostId: String, q: String, profile: String, source: String = "all") {
         hubSkillsBusy = true; hubSkillsError = null
         try {
-            val r = get("skills/search", mapOf("q" to q, "source" to source, "limit" to "20", "profile" to profile))
+            val r = get("skills/search", mapOf("q" to q, "source" to source, "limit" to "20", "profile" to profile), hostId)
             hubSkills = objects(r.optJSONArray("results"))
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { hubSkills = null; hubSkillsError = e.message ?: e.javaClass.simpleName
         } finally { hubSkillsBusy = false }
     }
 
-    /** Loads SKILL.md + file list of an installed skill. */
-    suspend fun loadSkillDetail(name: String, profile: String) {
+    /** Loads SKILL.md + file list of an installed skill of [profile] on [hostId]. */
+    suspend fun loadSkillDetail(hostId: String, name: String, profile: String) {
         skillDetail = null; skillDetailError = null; skillFile = null
         try {
-            skillDetail = get("skills/detail", mapOf("name" to name, "profile" to profile))
+            skillDetail = get("skills/detail", mapOf("name" to name, "profile" to profile), hostId)
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { skillDetailError = e.message ?: e.javaClass.simpleName }
     }
 
     /** Opens one file of an installed skill in the viewer. */
-    suspend fun loadSkillFile(name: String, path: String, profile: String) {
+    suspend fun loadSkillFile(hostId: String, name: String, path: String, profile: String) {
         skillFile = SkillFileView(path)
         skillFile = try {
-            SkillFileView(path, text = get("skills/file", mapOf("name" to name, "path" to path, "profile" to profile))
+            SkillFileView(path, text = get("skills/file", mapOf("name" to name, "path" to path, "profile" to profile), hostId)
                 .optString("content"))
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { SkillFileView(path, error = e.message ?: e.javaClass.simpleName) }
@@ -142,62 +150,66 @@ class SkillPluginController(val hub: ChatController) {
 
     fun closeSkillFile() { skillFile = null }
 
-    /** Installs a hub skill ([identifier] from the search result) on one profile or all. */
-    fun installSkill(identifier: String, all: Boolean, profile: String, onDone: () -> Unit = {}) =
-        write("skills/install", JSONObject().put("identifier", identifier).put("profiles", targets(all, profile)), onDone)
+    /** Installs a hub skill ([identifier] from the search result) on one profile or all, on [hostId]. */
+    fun installSkill(hostId: String, identifier: String, all: Boolean, profile: String, onDone: () -> Unit = {}) =
+        write(hostId, "skills/install", JSONObject().put("identifier", identifier).put("profiles", targets(all, profile)), onDone)
 
-    fun uninstallSkill(name: String, all: Boolean, profile: String, onDone: () -> Unit = {}) =
-        write("skills/uninstall", JSONObject().put("name", name).put("profiles", targets(all, profile)), onDone)
+    fun uninstallSkill(hostId: String, name: String, all: Boolean, profile: String, onDone: () -> Unit = {}) =
+        write(hostId, "skills/uninstall", JSONObject().put("name", name).put("profiles", targets(all, profile)), onDone)
 
-    /** Updates one skill (or every hub skill when [name] is null) on the given profiles. */
-    fun updateSkill(name: String?, all: Boolean, profile: String, onDone: () -> Unit = {}) {
+    /** Updates one skill (or every hub skill when [name] is null) on the given profiles of [hostId]. */
+    fun updateSkill(hostId: String, name: String?, all: Boolean, profile: String, onDone: () -> Unit = {}) {
         val b = JSONObject().put("profiles", targets(all, profile))
         if (name != null) b.put("name", name)
-        write("skills/update", b, onDone)
+        write(hostId, "skills/update", b, onDone)
     }
 
     // ---------- plugins ----------
 
-    /** Loads the installed plugins of [profile]. */
-    suspend fun loadPlugins(profile: String) {
+    /** Loads the installed plugins of [profile] on [hostId]. */
+    suspend fun loadPlugins(hostId: String, profile: String) {
         pluginsBusy = true; pluginsError = null
         try {
-            plugins = objects(get("plugins/list", mapOf("profile" to profile)).optJSONArray("plugins"))
+            plugins = objects(get("plugins/list", mapOf("profile" to profile), hostId).optJSONArray("plugins"))
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { plugins = null; pluginsError = e.message ?: e.javaClass.simpleName
         } finally { pluginsBusy = false }
     }
 
+    /** Installed plugins of [profile] on [hostId], returned without touching the screen state (the ALL view loads every profile this way). */
+    suspend fun fetchPlugins(hostId: String, profile: String): List<JSONObject> =
+        objects(get("plugins/list", mapOf("profile" to profile), hostId).optJSONArray("plugins"))
+
     /** Searches the curated plugin catalog; [q] must not be blank (the relay rejects an empty query). */
-    suspend fun searchCatalog(q: String, profile: String) {
+    suspend fun searchCatalog(hostId: String, q: String, profile: String) {
         catalogBusy = true; catalogError = null
         try {
-            val r = get("plugins/search", mapOf("q" to q, "profile" to profile))
+            val r = get("plugins/search", mapOf("q" to q, "profile" to profile), hostId)
             catalogPlugins = objects(r.optJSONArray("results"))
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { catalogPlugins = null; catalogError = e.message ?: e.javaClass.simpleName
         } finally { catalogBusy = false }
     }
 
-    suspend fun loadPluginDetail(name: String, profile: String) {
+    suspend fun loadPluginDetail(hostId: String, name: String, profile: String) {
         pluginDetail = null; pluginDetailError = null
         try {
-            pluginDetail = get("plugins/detail", mapOf("name" to name, "profile" to profile))
+            pluginDetail = get("plugins/detail", mapOf("name" to name, "profile" to profile), hostId)
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { pluginDetailError = e.message ?: e.javaClass.simpleName }
     }
 
-    /** Installs a plugin from a Git URL or owner/repo. The relay installs with --no-deps (the PC is not asked to pip). */
-    fun installPlugin(identifier: String, enable: Boolean, all: Boolean, profile: String, onDone: () -> Unit = {}) =
-        write("plugins/install", JSONObject().put("identifier", identifier).put("enable", enable)
+    /** Installs a plugin from a Git URL or owner/repo on [hostId]. The relay installs with --no-deps (the PC is not asked to pip). */
+    fun installPlugin(hostId: String, identifier: String, enable: Boolean, all: Boolean, profile: String, onDone: () -> Unit = {}) =
+        write(hostId, "plugins/install", JSONObject().put("identifier", identifier).put("enable", enable)
             .put("profiles", targets(all, profile)), onDone)
 
-    fun setPluginEnabled(name: String, enabled: Boolean, all: Boolean, profile: String, onDone: () -> Unit = {}) =
-        write("plugins/enable", JSONObject().put("name", name).put("enabled", enabled)
+    fun setPluginEnabled(hostId: String, name: String, enabled: Boolean, all: Boolean, profile: String, onDone: () -> Unit = {}) =
+        write(hostId, "plugins/enable", JSONObject().put("name", name).put("enabled", enabled)
             .put("profiles", targets(all, profile)), onDone)
 
-    fun removePlugin(name: String, all: Boolean, profile: String, onDone: () -> Unit = {}) =
-        write("plugins/remove", JSONObject().put("name", name).put("profiles", targets(all, profile)), onDone)
+    fun removePlugin(hostId: String, name: String, all: Boolean, profile: String, onDone: () -> Unit = {}) =
+        write(hostId, "plugins/remove", JSONObject().put("name", name).put("profiles", targets(all, profile)), onDone)
 
     // ---------- shared write path ----------
 
@@ -205,12 +217,12 @@ class SkillPluginController(val hub: ChatController) {
      * POST one write. The relay answers per profile ({results: {profile: {ok, error, output}}}); the call
      * counts as an error when any profile failed, and [onDone] runs when at least one profile succeeded.
      */
-    private fun write(path: String, body: JSONObject, onDone: () -> Unit) {
+    private fun write(hostId: String, path: String, body: JSONObject, onDone: () -> Unit) {
         if (busy) return
         scope.launch {
             busy = true; error = null; lastOk = 0; lastTotal = 0
             try {
-                val res = post(path, body, WRITE_TIMEOUT_S).optJSONObject("results") ?: JSONObject()
+                val res = post(path, body, WRITE_TIMEOUT_S, hostId).optJSONObject("results") ?: JSONObject()
                 val keys = res.keys().asSequence().toList()
                 val failed = keys.filter { !res.optJSONObject(it).orEmpty().optBoolean("ok") }
                 lastTotal = keys.size

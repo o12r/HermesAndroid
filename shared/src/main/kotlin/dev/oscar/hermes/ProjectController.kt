@@ -109,7 +109,7 @@ class ProjectController(val hub: ChatController) {
     fun switchOnPc(c: Chat, op: String, payload: JSONObject) = scope.launch {
         switching = true
         try {
-            val g = hub.conn.gatewayFor(c.profile); val sid = hub.conn.ensureLive(g, c)
+            val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
             val r = hub.msg.mutate(op, payload)
             if (r.optString("status") == "confirmation_required" || r.optBoolean("confirm_required")) {
                 val token = r.optString("confirm")
@@ -123,7 +123,7 @@ class ProjectController(val hub: ChatController) {
             }
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { hub.error = s(Str.switch_failed) + ": " + (e.message ?: e.javaClass.simpleName)
-            runCatching { syncFromPc(hub.conn.gatewayFor(c.profile), c, c.liveId ?: return@runCatching) }
+            runCatching { syncFromPc(hub.conn.gatewayFor(c.hostId, c.profile), c, c.liveId ?: return@runCatching) }
         } finally { switching = false }
     }
 
@@ -153,17 +153,18 @@ class ProjectController(val hub: ChatController) {
 
     fun cachedFor(p: String) = otherData[p] ?: loadSnap(p)
 
-    fun saveSnap(p: String, ss: List<Session>, pr: List<Project>, act: String?) = runCatching {
+    /** Caches a profile's sessions and projects; [hostId] null = the active host (legacy). */
+    fun saveSnap(p: String, ss: List<Session>, pr: List<Project>, act: String?, hostId: String? = null) = runCatching {
         val o = JSONObject().put("active", act ?: "")
         o.put("sessions", JSONArray().also { a -> ss.forEach { s -> a.put(JSONObject().put("id", s.id).put("title", s.title ?: JSONObject.NULL)
             .put("preview", s.preview ?: JSONObject.NULL).put("la", s.lastActive ?: JSONObject.NULL).put("n", s.count).put("src", s.source ?: JSONObject.NULL)) } })
         o.put("projects", JSONArray().also { a -> pr.forEach { x -> a.put(JSONObject().put("id", x.id).put("name", x.name).put("path", x.path ?: JSONObject.NULL)
             .put("home", x.isHome).put("auto", x.isAuto).put("arch", x.archived).put("ids", JSONArray(x.sessionIds)).put("cwd", x.homeCwd ?: JSONObject.NULL)) } })
-        store.setSnap(p, o.toString())
+        if (hostId == null) store.setSnap(p, o.toString()) else store.setSnap(hostId, p, o.toString())
     }
 
-    fun loadSnap(p: String): Triple<List<Session>, List<Project>, String?>? = runCatching {
-        val o = JSONObject(store.snap(p) ?: return null)
+    fun loadSnap(p: String, hostId: String? = null): Triple<List<Session>, List<Project>, String?>? = runCatching {
+        val o = JSONObject((if (hostId == null) store.snap(p) else store.snap(hostId, p)) ?: return null)
         fun JSONObject.s(k: String) = if (isNull(k)) null else optString(k)
         val sa = o.getJSONArray("sessions"); val pa = o.getJSONArray("projects")
         Triple((0 until sa.length()).map { sa.getJSONObject(it) }.map { Session(it.getString("id"), it.s("title"), it.s("preview"),
@@ -184,15 +185,8 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** Make [p] the current profile without leaving the session page; its cached lists show at once. */
-    fun enterProfile(p: String) {
-        if (p == hub.profile) return
-        otherData = otherData + (hub.profile to Triple(hub.conn.sessions, projects, activeProject))
-        val d = cachedFor(p)
-        serverCommands = emptyList(); hub.profile = p; store.profile = p
-        hub.cur = hub.fresh(p); hub.conn.sessions = d?.first ?: emptyList(); projects = d?.second ?: emptyList(); activeProject = d?.third
-        expandedProfiles = expandedProfiles + p
-        hub.conn.refreshSessions(); loadMeta()
-    }
+    /** Legacy: opens a fresh chat on profile [p] of the active host. The global profile is not changed. */
+    fun enterProfile(p: String, hostId: String = hub.activeHostId()) { hub.openSession(hostId, p, null) }
 
     suspend fun fetchProjects(g: GatewayWs): Pair<List<Project>, String?> {
         var active: String? = null
@@ -220,49 +214,50 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** New chat whose working folder is the project's folder (so it lands in that project). */
-    fun newChatIn(p: Project?) {
+    fun newChatIn(p: Project?, hostId: String = hub.activeHostId()) {
         // null = "uncategorised": the Home project (no project), never the current/default one.
         val t = p ?: projects.find { it.isHome }
         newChatNone = p == null && t == null
-        newChatCwd = t?.path ?: t?.homeCwd; hub.msg.newChat()
+        newChatCwd = t?.path ?: t?.homeCwd; hub.msg.newChat(hostId)
     }
 
     /** Re-home a stored session into a project by switching its working folder (what the desktop does). */
-    fun moveToProject(s: Session, p: Project) = scope.launch {
+    fun moveToProject(s: Session, p: Project, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
         val cwd = p.path ?: p.homeCwd ?: hub.pc.pcHome
         if (cwd == null) { hub.error = s(Str.move_no_folder); return@launch }
         try {
-            if (!moveOne(s, cwd)) { hub.error = s(Str.move_busy); return@launch }
+            if (!moveOne(s, cwd, hostId, prof)) { hub.error = s(Str.move_busy); return@launch }
             hub.status = s(Str.moved_to, p.name); hub.conn.refreshSessions()
         } catch (e: Exception) { hub.conn.fail(e) }
     }
 
     /** Move several sessions of the current profile into [p] (busy ones are skipped). */
-    fun moveManyToProject(list: List<Session>, p: Project) = scope.launch {
+    fun moveManyToProject(list: List<Session>, p: Project, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
         val cwd = p.path ?: p.homeCwd ?: hub.pc.pcHome
         if (cwd == null) { hub.error = s(Str.move_no_folder); return@launch }
         try {
             var skipped = 0
-            for (x in list) if (!moveOne(x, cwd)) skipped++
+            for (x in list) if (!moveOne(x, cwd, hostId, prof)) skipped++
             if (skipped > 0) hub.error = s(Str.move_busy) else hub.status = s(Str.moved_to, p.name)
             hub.conn.refreshSessions()
         } catch (e: Exception) { hub.conn.fail(e); hub.conn.refreshSessions() }
     }
 
-    fun deleteMany(list: List<Session>) = scope.launch {
+    fun deleteMany(list: List<Session>, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
         try {
             val ids = list.map { it.id }.toSet()
-            for (x in list) hub.api().delete(x.id)
-            hub.chats.removeAll { it.profile == hub.profile && it.id in ids }; hub.tabs.removeAll { it.profile == hub.profile && it.id in ids }
+            for (x in list) hub.apiFor(hostId, prof).delete(x.id)
+            hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id in ids }
+            hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id in ids }
             if (hub.currentId in ids) hub.msg.newChat()
         } catch (e: Exception) { hub.conn.fail(e) }
         hub.conn.refreshSessions()
     }
 
     /** false = the session is busy and was not moved. */
-    suspend fun moveOne(s: Session, cwd: String): Boolean {
+    suspend fun moveOne(s: Session, cwd: String, hostId: String = hub.activeHostId(), prof: String = hub.profile): Boolean {
         run {
-            val g = hub.conn.gateway()
+            val g = hub.conn.gatewayFor(hostId, prof)
             val snap = g.call("session.resume", JSONObject().put("session_id", s.id).put("omit_messages", true))
             fun params(rev: Int, gen: Int) = JSONObject().put("session_id", snap.getString("session_id")).put("request_id", UUID.randomUUID().toString())
                 .put("expected_revision", rev).put("expected_generation", gen).put("operation", "workspace").put("payload", JSONObject().put("cwd", cwd))
@@ -288,8 +283,8 @@ class ProjectController(val hub: ChatController) {
         ctxBusy = true; ctxError = null
         try {
             val o = withContext(Dispatchers.IO) {
-                val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-                val b = okhttp3.Request.Builder().url(store.relayBase().trimEnd('/') + "/config/context").header("Authorization", "Bearer $key")
+                val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
+                val b = okhttp3.Request.Builder().url(hub.relayBaseOf().trimEnd('/') + "/config/context").header("Authorization", "Bearer $key")
                 if (values != null) b.post(values.toString().toRequestBody("application/json".toMediaType()))
                 hub.relayHttp.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
@@ -310,8 +305,8 @@ class ProjectController(val hub: ChatController) {
         modelBusy = true; modelError = null
         try {
             val o = withContext(Dispatchers.IO) {
-                val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-                val b = okhttp3.Request.Builder().url(store.relayBase().trimEnd('/') + "/config/models?profile=" + java.net.URLEncoder.encode(profile.ifBlank { "default" }, "UTF-8")).header("Authorization", "Bearer $key")
+                val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
+                val b = okhttp3.Request.Builder().url(hub.relayBaseOf().trimEnd('/') + "/config/models?profile=" + java.net.URLEncoder.encode(profile.ifBlank { "default" }, "UTF-8")).header("Authorization", "Bearer $key")
                 if (models != null) b.post((if (all) JSONObject(models.toString()).put("all_profiles", true) else models).toString().toRequestBody("application/json".toMediaType()))
                 hub.relayHttp.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
@@ -332,8 +327,8 @@ class ProjectController(val hub: ChatController) {
         delegBusy = true; delegError = null
         try {
             val o = withContext(Dispatchers.IO) {
-                val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-                val b = okhttp3.Request.Builder().url(store.relayBase().trimEnd('/') + "/config/delegation").header("Authorization", "Bearer $key")
+                val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
+                val b = okhttp3.Request.Builder().url(hub.relayBaseOf().trimEnd('/') + "/config/delegation").header("Authorization", "Bearer $key")
                 if (deleg != null) b.post(deleg.toString().toRequestBody("application/json".toMediaType()))
                 hub.relayHttp.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
@@ -354,8 +349,8 @@ class ProjectController(val hub: ChatController) {
         advBusy = true; advError = null
         try {
             val o = withContext(Dispatchers.IO) {
-                val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-                val url = store.relayBase().trimEnd('/') + "/config/delegation/advanced?profile=" + java.net.URLEncoder.encode(profile, "UTF-8")
+                val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
+                val url = hub.relayBaseOf().trimEnd('/') + "/config/delegation/advanced?profile=" + java.net.URLEncoder.encode(profile, "UTF-8")
                 val b = okhttp3.Request.Builder().url(url).header("Authorization", "Bearer $key")
                 if (body != null) b.post(body.toString().toRequestBody("application/json".toMediaType()))
                 hub.relayHttp.newCall(b.build()).execute().use { r ->
@@ -393,8 +388,8 @@ class ProjectController(val hub: ChatController) {
     }
 
     private fun pushHttp(path: String, body: JSONObject?): JSONObject {
-        val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-        val b = okhttp3.Request.Builder().url(store.relayBase().trimEnd('/') + path).header("Authorization", "Bearer $key")
+        val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
+        val b = okhttp3.Request.Builder().url(hub.relayBaseOf().trimEnd('/') + path).header("Authorization", "Bearer $key")
         if (body != null) b.post(body.toString().toRequestBody("application/json".toMediaType()))
         return hub.relayHttp.newCall(b.build()).execute().use { r ->
             val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
@@ -527,12 +522,12 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** Point a project at another folder: attach it as the primary path and detach the old one. */
-    fun changeProjectFolder(p: Project, folder: String) = scope.launch {
+    fun changeProjectFolder(p: Project, folder: String, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
         try {
             val f = folder.trim()
-            hub.conn.gateway().call("projects.add_folder", JSONObject().put("id", p.id).put("path", f).put("is_primary", true))
+            hub.conn.gatewayFor(hostId, prof).call("projects.add_folder", JSONObject().put("id", p.id).put("path", f).put("is_primary", true))
             val old = p.path
-            if (old != null && old != f) runCatching { hub.conn.gateway().call("projects.remove_folder", JSONObject().put("id", p.id).put("path", old)) }
+            if (old != null && old != f) runCatching { hub.conn.gatewayFor(hostId, prof).call("projects.remove_folder", JSONObject().put("id", p.id).put("path", old)) }
             hub.status = s(Str.pf_folder_changed, p.name); hub.conn.refreshSessions()
         } catch (e: Exception) { hub.conn.fail(e) }
     }
@@ -550,26 +545,27 @@ class ProjectController(val hub: ChatController) {
             hub.conn.refreshSessions()
         } catch (e: Exception) { hub.conn.fail(e) }
     }
-    fun archiveProject(p: Project, restore: Boolean = false) = scope.launch {
-        try { hub.conn.gateway().call("projects.archive", JSONObject().put("id", p.id).put("restore", restore)); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) }
+    fun archiveProject(p: Project, restore: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
+        try { hub.conn.gatewayFor(hostId, prof).call("projects.archive", JSONObject().put("id", p.id).put("restore", restore)); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) }
     }
     /** Deletes the project grouping; with [deleteFolder] also its folder on the PC (via the relay, with guards). */
-    fun deleteProject(p: Project, deleteFolder: Boolean = false, deleteSessions: Boolean = false) = scope.launch {
+    fun deleteProject(p: Project, deleteFolder: Boolean = false, deleteSessions: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
         try {
             if (deleteSessions) {
                 val ids = p.sessionIds.toSet()
-                for (id in ids) runCatching { hub.api().delete(id) }
-                hub.chats.removeAll { it.profile == hub.profile && it.id in ids }; hub.tabs.removeAll { it.profile == hub.profile && it.id in ids }
+                for (id in ids) runCatching { hub.apiFor(hostId, prof).delete(id) }
+                hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id in ids }
+                hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id in ids }
                 if (hub.currentId in ids) hub.msg.newChat()
             }
             if (deleteFolder && p.path != null) {
                 hub.pc.fsCall("rmdir", p.path!!, projects.filter { it.id != p.id && !it.isHome }.mapNotNull { it.path })
             }
-            hub.conn.gateway().call("projects.delete", JSONObject().put("id", p.id)); hub.conn.refreshSessions()
+            hub.conn.gatewayFor(hostId, prof).call("projects.delete", JSONObject().put("id", p.id)); hub.conn.refreshSessions()
         } catch (e: Exception) { hub.conn.fail(e); hub.conn.refreshSessions() }
     }
-    fun setActiveProject(p: Project?) = scope.launch {
-        runCatching { hub.conn.gateway().call("projects.set_active", if (p == null || p.isHome) JSONObject() else JSONObject().put("id", p.id)) }
+    fun setActiveProject(p: Project?, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
+        runCatching { hub.conn.gatewayFor(hostId, prof).call("projects.set_active", if (p == null || p.isHome) JSONObject() else JSONObject().put("id", p.id)) }
         activeProject = p?.takeUnless { it.isHome }?.id
     }
 

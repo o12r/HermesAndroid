@@ -69,15 +69,20 @@ class ScreenController(val hub: ChatController) {
 
     fun openScreens(from: Screen) { hub.openPage("pc") }
 
-    fun loadScreens() = scope.launch {
+    /** Clears the screen list and agent state of the previous host (call when the active host changes). */
+    fun resetForHost() { pcScreens = emptyList(); vdAgents = emptySet(); vdMode = null; vdAgent = false; vdScreenOff = false; vdDimmed = false }
+
+    /** Screens of [hostId] (default: the active host). */
+    fun loadScreens(hostId: String = hub.activeHostId()) = scope.launch {
         screensBusy = true
         try {
             val o = withContext(Dispatchers.IO) {
-                hub.relayHttp.newCall(hub.relayRequest("/vdisplay/screens", JSONObject())).execute().use { r ->
+                hub.relayFor(hostId).let { c -> c.http.newCall(c.request("/vdisplay/screens", JSONObject())).execute() }.use { r ->
                     if (!r.isSuccessful) throw ApiException("HTTP ${r.code}")
                     JSONObject(r.body!!.string())
                 }
             }
+            if (hostId != hub.activeHostId()) return@launch   // host switched while loading: not for this list
             val a = o.optJSONArray("screens") ?: JSONArray()
             fun JSONObject.optS(k: String) = optString(k).ifBlank { null }
             val raw = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { j ->
@@ -87,9 +92,9 @@ class ScreenController(val hub: ChatController) {
             pcScreens = raw
             vdAgents = raw.mapNotNull { it.session }.toSet()
             // Name each agent screen after its session, grouped by that session's profile and project.
-            val key = store.apiKey ?: return@launch
+            val key = hub.relayKeyOf(hostId) ?: return@launch
             val named = raw.filter { it.kind == "agent" }.groupBy { it.profile ?: "default" }.flatMap { (prof, list) ->
-                val titles = runCatching { ApiClient(store.relayBase(), prof, key).sessions().associate { it.id to it.title } }
+                val titles = runCatching { ApiClient(hub.relayBaseOf(hostId), prof, key).sessions().associate { it.id to it.title } }
                     .getOrDefault(emptyMap())
                 val projs = runCatching {
                     val t = hub.conn.gatewayFor(prof).call("projects.tree", JSONObject().put("preview_limit", 0).put("session_limit", 1000))
@@ -102,13 +107,13 @@ class ScreenController(val hub: ChatController) {
                 }.getOrDefault(emptyMap())
                 list.map { it.copy(title = titles[it.session], project = projs[it.session]) }
             }
-            pcScreens = raw.filter { it.kind != "agent" } + named
+            if (hostId == hub.activeHostId()) pcScreens = raw.filter { it.kind != "agent" } + named
         } catch (e: Exception) { hub.status = e.message } finally { screensBusy = false }
     }
 
     /** JPEG of one PC screen, decoded. */
-    suspend fun screenShotBytes(name: String): ByteArray = withContext(Dispatchers.IO) {
-        hub.relayHttp.newCall(hub.relayRequest("/vdisplay/shot", JSONObject().put("display", name))).execute().use { r ->
+    suspend fun screenShotBytes(name: String, hostId: String = hub.activeHostId()): ByteArray = withContext(Dispatchers.IO) {
+        hub.relayFor(hostId).let { c -> c.http.newCall(c.request("/vdisplay/shot", JSONObject().put("display", name))).execute() }.use { r ->
             if (!r.isSuccessful) throw ApiException(runCatching { JSONObject(r.body!!.string()).optString("error") }
                 .getOrNull()?.ifBlank { null } ?: "HTTP ${r.code}")
             r.body!!.bytes()
@@ -116,15 +121,15 @@ class ScreenController(val hub: ChatController) {
     }
 
     /** Close a session's agent screen (only the agent opens one; the phone may close it). */
-    fun closeAgentScreen(session: String) = scope.launch {
+    fun closeAgentScreen(session: String, hostId: String = hub.activeHostId()) = scope.launch {
         screensBusy = true
         try {
             withContext(Dispatchers.IO) {
-                hub.relayHttp.newCall(hub.relayRequest("/vdisplay/off", JSONObject().put("session", session))).execute().close()
+                hub.relayFor(hostId).let { c -> c.http.newCall(c.request("/vdisplay/off", JSONObject().put("session", session))).execute() }.close()
             }
         } catch (e: Exception) { hub.status = e.message } finally { screensBusy = false }
         if (session == hub.cur.id) vdAgent = false
-        loadScreens()
+        loadScreens(hostId)
     }
 
     var keyCombos by mutableStateOf(store.keyCombos())
@@ -132,11 +137,11 @@ class ScreenController(val hub: ChatController) {
     fun removeCombo(c: String) { keyCombos = keyCombos - c; store.setKeyCombos(keyCombos) }
 
     /** Simulates a key chord on the PC (relay POST /pc/keys). */
-    fun sendKeys(combo: String) = scope.launch {
+    fun sendKeys(combo: String, hostId: String = hub.activeHostId()) = scope.launch {
         try {
             val msg = withContext(Dispatchers.IO) {
-                val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-                val url = store.relayBase().trimEnd('/') + "/pc/keys"
+                val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
+                val url = hub.relayBaseOf(hostId).trimEnd('/') + "/pc/keys"
                 okhttp3.OkHttpClient.Builder().readTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
                     .newCall(okhttp3.Request.Builder().url(url).header("Authorization", "Bearer $key")
                         .post(JSONObject().put("keys", combo).toString().toRequestBody("application/json".toMediaType())).build()).execute().use { r ->
@@ -148,12 +153,12 @@ class ScreenController(val hub: ChatController) {
         } catch (e: Exception) { hub.status = e.message }
     }
 
-    fun vdisplay(op: String, display: String? = null) = scope.launch {
+    fun vdisplay(op: String, display: String? = null, hostId: String = hub.activeHostId()) = scope.launch {
         vdBusy = true
         try {
             val o = withContext(Dispatchers.IO) {
-                val key = store.apiKey ?: throw ApiException(s(Str.err_set_key))
-                val url = store.relayBase().trimEnd('/') + "/vdisplay/" + op
+                val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
+                val url = hub.relayBaseOf(hostId).trimEnd('/') + "/vdisplay/" + op
                 okhttp3.OkHttpClient.Builder().readTimeout(90, java.util.concurrent.TimeUnit.SECONDS).build()
                     .newCall(okhttp3.Request.Builder().url(url).header("Authorization", "Bearer $key")
                         .post(JSONObject().put("session", hub.cur.id ?: "").apply { display?.let { put("display", it) } }.toString().toRequestBody("application/json".toMediaType())).build()).execute().use { r ->
@@ -161,24 +166,26 @@ class ScreenController(val hub: ChatController) {
                         runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
                     }
             }
-            vdMode = when {
-                o == null -> null
-                o.has("installed") && !o.optBoolean("installed") -> "none"
-                else -> "ok"
+            if (hostId == hub.activeHostId()) {   // a response for a host that is no longer active is dropped
+                vdMode = when {
+                    o == null -> null
+                    o.has("installed") && !o.optBoolean("installed") -> "none"
+                    else -> "ok"
+                }
+                if (o != null && (op == "dim" || op == "undim")) {
+                    if (o.optBoolean("ok")) vdDimmed = op == "dim"
+                } else if (o != null) {
+                    val m = o.optString("mode")
+                    vdAgent = if (o.has("agent")) o.optBoolean("agent") else m == "extend"
+                    vdScreenOff = if (o.has("screen_off")) o.optBoolean("screen_off") else m == "second-only"
+                    if (o.has("user_screen_available")) vdScreenOffAvailable = o.optBoolean("user_screen_available")
+                    o.optJSONObject("agents")?.let { a -> vdAgents = a.keys().asSequence().toSet() }
+                        ?: hub.cur.id?.let { id -> vdAgents = if (vdAgent) vdAgents + id else vdAgents - id }
+                }
+                o?.optString("error")?.takeIf { it.isNotBlank() }?.let { hub.status = it }
             }
-            if (o != null && (op == "dim" || op == "undim")) {
-                if (o.optBoolean("ok")) vdDimmed = op == "dim"
-            } else if (o != null) {
-                val m = o.optString("mode")
-                vdAgent = if (o.has("agent")) o.optBoolean("agent") else m == "extend"
-                vdScreenOff = if (o.has("screen_off")) o.optBoolean("screen_off") else m == "second-only"
-                if (o.has("user_screen_available")) vdScreenOffAvailable = o.optBoolean("user_screen_available")
-                o.optJSONObject("agents")?.let { a -> vdAgents = a.keys().asSequence().toSet() }
-                    ?: hub.cur.id?.let { id -> vdAgents = if (vdAgent) vdAgents + id else vdAgents - id }
-            }
-            o?.optString("error")?.takeIf { it.isNotBlank() }?.let { hub.status = it }
         } catch (e: Exception) { hub.status = e.message } finally { vdBusy = false }
-        if (op.startsWith("screen-") && hub.activePage?.page == "pc") loadScreens()
+        if (op.startsWith("screen-") && hub.activePage?.page == "pc") loadScreens(hostId)
     }
 
 }

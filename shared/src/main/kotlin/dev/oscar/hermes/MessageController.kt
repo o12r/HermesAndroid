@@ -44,28 +44,26 @@ class MessageController(val hub: ChatController) {
     fun note(text: String) { hub.messages.add(UiMsg("system", text)) }
 
     /** Share this device's reply stats with the PC relay (best effort; an older relay just 404s). */
-    fun pushReplyStats(sid: String) = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-        runCatching { hub.relayJson("POST", "/stats", JSONObject().put("session", sid).put("stats", store.replyStatsJson(sid)).toString()) }
+    fun pushReplyStats(sid: String, hostId: String = hub.activeHostId()) = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        runCatching { hub.relayFor(hostId).json("POST", "/stats", JSONObject().put("session", sid).put("stats", store.replyStatsJson(sid)).toString()) }
     }
     /** Pull stats other devices measured and push ours the relay lacks. Blocking: call from IO. */
-    fun syncReplyStats(sid: String) {
+    fun syncReplyStats(sid: String, hostId: String = hub.activeHostId()) {
         runCatching {
-            val remote = JSONObject(hub.relayJson("GET", "/stats?session=" + java.net.URLEncoder.encode(sid, "UTF-8"), null) ?: return)
+            val remote = JSONObject(hub.relayFor(hostId).json("GET", "/stats?session=" + java.net.URLEncoder.encode(sid, "UTF-8"), null) ?: return)
             val mine = store.replyStatsJson(sid)
             store.mergeReplyStats(sid, remote)
-            if (mine.keys().asSequence().any { !remote.has(it) }) hub.relayJson("POST", "/stats", JSONObject().put("session", sid).put("stats", mine).toString())
+            if (mine.keys().asSequence().any { !remote.has(it) }) hub.relayFor(hostId).json("POST", "/stats", JSONObject().put("session", sid).put("stats", mine).toString())
         }
     }
-    /** From a notification tap: open [id] in [prof] (switching profile if needed). */
-    fun openFromNotification(prof: String?, id: String) {
-        val p = prof ?: hub.profile
-        hub.chats.find { it.profile == p && it.id == id }?.let { hub.addTab(it); hub.switchTo(it); return }
-        if (p != hub.profile) {
-            hub.profile = p; store.profile = p
-            hub.proj.serverCommands = emptyList(); hub.proj.projects = emptyList(); hub.proj.loadMeta()
-        }
-        open(Session(id, null, null, null, 0, null)); hub.conn.refreshSessions()
+    /** From a notification tap: open [id] of [prof] on [hostId] (null = active host). The global profile is not changed. */
+    fun openFromNotification(hostId: String?, prof: String?, id: String) {
+        val h = hostId?.takeIf { hub.conn.registry.host(it) != null } ?: hub.activeHostId()
+        hub.openSession(h, prof ?: hub.profile, id)
+        hub.refreshHost(h)
     }
+    /** Legacy: notification of the active host. */
+    fun openFromNotification(prof: String?, id: String) = openFromNotification(null, prof, id)
 
     fun open(s: Session) {
         val c = hub.chatFor(hub.profile, s.id, s.title)
@@ -78,7 +76,7 @@ class MessageController(val hub: ChatController) {
             if (!c.streaming || !c.loaded) loadMessagesInto(c)
             // Subscribe right away so Hermes's questions, approvals and replies from a turn
             // started elsewhere (e.g. the desktop) show up live.
-            runCatching { val g = hub.conn.gatewayFor(c.profile); hub.conn.ensureLive(g, c) }.onFailure { if (hub.cur === c) hub.conn.fail(it) }
+            runCatching { val g = hub.conn.gatewayFor(c.hostId, c.profile); hub.conn.ensureLive(g, c) }.onFailure { if (hub.cur === c) hub.conn.fail(it) }
             hub.loadChatCtx(c)
         }
     }
@@ -87,7 +85,7 @@ class MessageController(val hub: ChatController) {
     suspend fun refreshIds(c: Chat = hub.cur) {
         val id = c.id ?: return
         // The loaded list is only the newest turns: fetch the same tail and align it from the end.
-        val stored = runCatching { hub.apiFor(c.profile).messagesPage(id, turns = c.loadedTurns + 2).msgs }.getOrNull() ?: return
+        val stored = runCatching { hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = c.loadedTurns + 2).msgs }.getOrNull() ?: return
         val messages = c.messages
         var j = stored.size - 1
         for (i in messages.indices.reversed()) {
@@ -139,12 +137,14 @@ class MessageController(val hub: ChatController) {
             } catch (e: Exception) { hub.conn.fail(e) }
         }
     }
-    fun newChat() {
+    /** New chat on [hostId] (blank or unknown = the active host), current profile. */
+    fun newChat(hostId: String = "") {
+        val h = hostId.takeIf { hub.conn.registry.host(it) != null } ?: hub.activeHostId()
         val project = hub.proj.newChatCwd?.let { cwd -> hub.proj.projects.find { it.path == cwd || it.homeCwd == cwd } } ?: (if (hub.proj.newChatNone) null else hub.proj.fabProject)
-        val c = hub.fresh(hub.profile)
+        val c = hub.chatFor(h, hub.profile, null)   // id null = always a new chat; registers it in chats
         c.newCwd = hub.proj.newChatCwd ?: project?.let { p -> p.path ?: p.homeCwd }
         c.projectId = project?.id
-        hub.cur = c; hub.chats.add(c); hub.addTab(c)
+        hub.cur = c; hub.addTab(c)
         hub.proj.newChatCwd = null; hub.proj.newChatNone = false; hub.attachments.clear(); hub.activePage = null
     }
 
@@ -160,7 +160,7 @@ class MessageController(val hub: ChatController) {
             if (store.mediaDone(key)) continue
             store.markMedia(key)
             scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching { hub.relayJson("POST", "/outbox/send", JSONObject().put("path", path).put("session", sid.orEmpty()).put("ts", anchor).toString()) }
+                runCatching { hub.relayFor(c.hostId).json("POST", "/outbox/send", JSONObject().put("path", path).put("session", sid.orEmpty()).put("ts", anchor).toString()) }
                     .onFailure { store.unmarkMedia(key) }
                     .onSuccess { if (it == null) store.unmarkMedia(key) }
             }
@@ -170,14 +170,14 @@ class MessageController(val hub: ChatController) {
     suspend fun loadMessagesInto(c: Chat) {
         val id = c.id ?: return
         try {
-            syncReplyStats(id)
+            syncReplyStats(id, c.hostId)
             // Newest turns only. A reload keeps every turn already loaded (and any older batch the user scrolled to):
             // the window is widened by the turns that finished since the last load.
             val known = c.messages.lastOrNull { it.role == "user" && it.id != null }?.id
-            var page = hub.apiFor(c.profile).messagesPage(id, turns = if (c.loadedTurns > 0) c.loadedTurns else historyTurns())
+            var page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = if (c.loadedTurns > 0) c.loadedTurns else historyTurns())
             if (c.loadedTurns > 0 && known != null) {
                 val fresh = page.msgs.count { it.role == "user" && (it.id ?: 0) > known }
-                if (fresh > 0) page = hub.apiFor(c.profile).messagesPage(id, turns = c.loadedTurns + fresh)
+                if (fresh > 0) page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = c.loadedTurns + fresh)
             }
             val m = page.msgs
             // History: a server assistant ts can be the turn start, so the card goes after the whole turn, i.e. just before the
@@ -213,7 +213,7 @@ class MessageController(val hub: ChatController) {
         if (!c.loaded || !c.hasMoreHistory || c.loadingOlder) return 0
         c.loadingOlder = true
         try {
-            val page = hub.apiFor(c.profile).messagesPage(id, turns = historyTurns(), beforeOffset = c.oldestLoadedOffset)
+            val page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = historyTurns(), beforeOffset = c.oldestLoadedOffset)
             val have = c.messages.mapNotNull { it.id }.toHashSet()
             val older = page.msgs.filter { m -> m.id == null || m.id !in have }
             page.msgs.forEachIndexed { i, r ->
@@ -238,10 +238,10 @@ class MessageController(val hub: ChatController) {
         } finally { c.loadingOlder = false }
     }
 
-    fun rename(s: Session, title: String) = scope.launch {
-        try { hub.api().rename(s.id, title); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
-    fun delete(s: Session) = scope.launch {
-        try { hub.api().delete(s.id); hub.chats.removeAll { it.profile == hub.profile && it.id == s.id }; hub.tabs.removeAll { it.profile == hub.profile && it.id == s.id }; if (hub.currentId == s.id) newChat(); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
+    fun rename(s: Session, title: String, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
+        try { hub.apiFor(hostId, prof).rename(s.id, title); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
+    fun delete(s: Session, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
+        try { hub.apiFor(hostId, prof).delete(s.id); hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; if (hub.currentId == s.id) newChat(hostId); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
 
     // ---------- sending ----------
     fun send(text: String) {
@@ -269,7 +269,7 @@ class MessageController(val hub: ChatController) {
                 else { hub.proj.chooseEffort(e); note(s(Str.note_thinking, e.ifBlank { s(Str.default_) })) }
             }
             "stop" -> stop()
-            "profile" -> if (arg in hub.conn.profileNames()) hub.conn.setProfileTo(arg) else note(s(Str.note_profiles, hub.conn.profileNames().joinToString(", ")))
+            "profile" -> if (arg in hub.conn.profileNames()) hub.openSession(hub.activeHostId(), arg, null) else note(s(Str.note_profiles, hub.conn.profileNames().joinToString(", ")))
             "sessions" -> { hub.openPage("sessions") }
             "delete" -> {
                 val id = hub.currentId

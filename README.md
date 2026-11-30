@@ -82,7 +82,7 @@ directly, so leave `API_SERVER_ENABLED` as it is unless you need that API for so
 | 3 | Copies the relay to `%LOCALAPPDATA%\hermes\launchers\`, registers the `Hermes_PhoneRelay` scheduled task (logon, wake, every 5 min), starts it and checks `/health`. |
 | 4 | Finds a local APK (`-Apk`, or the debug build) for adb install. The phone gets updates from GitHub, not from this PC. |
 | 5 | Installs the skills `hermes-android` and `hermes-agent-screen` into the profiles you choose (picker window, or console prompt). |
-| 6 | Installs the **tray** icon (green / yellow / red for relay, gateway and Tailscale). It runs as administrator through its own scheduled task. |
+| 6 | Installs the **Hermes relay** tray icon (green / yellow / red for relay, gateway and Tailscale). It runs as administrator through its own scheduled task. |
 | 7 | Installs the **virtual display driver** (SudoVDA) with one UAC prompt, unless already installed. See the note below. |
 | 8 | Pairs the phone: over USB if one is connected, otherwise opens a page with two QR codes. |
 

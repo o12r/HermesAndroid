@@ -109,63 +109,54 @@ private fun PcCard(title: String, info: String, actions: @Composable RowScope.()
 fun ScreensScreen(vm: ChatViewModel) {
     var open by remember { mutableStateOf<Set<String>>(emptySet()) }
     fun toggle(sc: PcScreen) { open = if (sc.name in open) open - sc.name else open + sc.name }
-    LaunchedEffect(Unit) { vm.c.scr.vdisplay("status") }
+    // Switching host resets the screen list and reloads it from the newly active host.
+    val hid = vm.c.activeHostId()
+    LaunchedEffect(hid) { vm.c.scr.resetForHost(); vm.c.scr.vdisplay("status", hostId = hid); vm.c.scr.loadScreens(hid) }
     Column(Modifier.fillMaxSize()) {
         HermesTopBar(vm, title = { Text(stringResource(R.string.pc), maxLines = 1, style = MaterialTheme.typography.titleMedium) },
             nav = { IconButton(onClick = { vm.c.leavePage() }, modifier = Modifier.size(40.dp)) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } },
-            onRefresh = { vm.c.scr.loadScreens() }, refreshEnabled = !vm.c.scr.screensBusy)
+            onRefresh = { vm.c.scr.loadScreens(hid) }, refreshEnabled = !vm.c.scr.screensBusy)
         ChatTabs(vm, onList = true)
+        PcHostSwitcher(vm)
+        HostNameLine(vm)
         vm.uiFeatures.forEach { it.Slot(vm, "pc.top") }
         if (vm.c.scr.screensBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
         val pc = vm.c.scr.pcScreens.filter { it.kind != "agent" }
         val agents = vm.c.scr.pcScreens.filter { it.kind == "agent" }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        when (vm.c.scr.vdMode) {
-            null -> Text(stringResource(R.string.vd_unavailable), style = MaterialTheme.typography.bodySmall)
-            "none" -> Text(stringResource(R.string.vd_no_driver), style = MaterialTheme.typography.bodySmall)
-            else -> {
-                // 1) agent screen of this chat
-                PcCard(stringResource(R.string.vd_agent_chat, vm.c.currentTitle ?: stringResource(R.string.chat)), stringResource(R.string.vd_hint)) {
-                    // Only the agent opens its screen (when it needs a UI); the phone can see it and close it.
-                    if (vm.c.scr.vdAgent) TextButton(onClick = { vm.c.scr.vdisplay("off") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_close)) }
-                    else Text(stringResource(R.string.vd_none), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                when (vm.c.scr.vdMode) {
+                    null -> Text(stringResource(R.string.vd_unavailable), style = MaterialTheme.typography.bodySmall)
+                    "none" -> Text(stringResource(R.string.vd_no_driver), style = MaterialTheme.typography.bodySmall)
+                    else -> {}
                 }
-                // 3) key chords
-                var newCombo by rememberSaveable { mutableStateOf("") }
-                PcCard(stringResource(R.string.pc_keys_title), stringResource(R.string.pc_keys_hint)) {}
-                if (vm.c.scr.keyCombos.isNotEmpty()) androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    vm.c.scr.keyCombos.forEach { c ->
-                        Box(Modifier.combinedClickable(onClick = { vm.c.scr.sendKeys(c) }, onLongClick = { vm.c.scr.removeCombo(c) })) {
-                            AssistChip(onClick = { vm.c.scr.sendKeys(c) }, label = { Text(c) })
-                        }
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(newCombo, { newCombo = it }, Modifier.weight(1f), singleLine = true,
-                        placeholder = { Text(stringResource(R.string.pc_keys_placeholder)) })
-                    IconButton(onClick = { vm.c.scr.addCombo(newCombo); newCombo = "" }, enabled = newCombo.isNotBlank()) { Icon(Icons.Default.Add, stringResource(R.string.pc_keys_add)) }
-                    IconButton(onClick = { vm.c.scr.sendKeys(newCombo.trim().lowercase().replace(" ", "")) }, enabled = newCombo.isNotBlank()) { Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.pc_keys_send)) }
-                }
-            }
-        }
-        if (vm.c.scr.vdBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (vm.c.scr.vdBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 HorizontalDivider()
             } }
             if (vm.uiFeatures.any { it.hasPage("files") }) item { ListItem(leadingContent = { Icon(Icons.Default.Folder, null) }, headlineContent = { Text(stringResource(R.string.pf_title)) },
                 supportingContent = { Text(stringResource(R.string.pf_hint)) }, modifier = Modifier.clickable { vm.c.openPage("files") }) }
             item { Text(stringResource(R.string.screens_pc), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
-            items(pc, key = { "pc:" + it.name }) { sc -> Column { ScreenRow(screenLabel(sc), sc, sc.on, screenActions(vm, sc)) { toggle(sc) }
-                if (sc.name in open) ScreenInline(vm, sc) { open = open - sc.name } } }
             if (vm.c.scr.vdMode != null) item {
-                // monitor power (screen off = power only), under the PC screens list
-                PcCard(stringResource(R.string.vd_power_title),
-                    stringResource(R.string.vd_dim_hint) + "\n\n" + stringResource(if (vm.c.scr.vdScreenOffAvailable) R.string.vd_screen_off_hint else R.string.vd_screen_off_need_driver)) {
-                    if (vm.c.scr.vdScreenOff) OutlinedButton(onClick = { vm.c.scr.vdisplay("screen-on") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_wake_all)) }
-                    if (vm.c.scr.vdDimmed) FilledTonalButton(onClick = { vm.c.scr.vdisplay("undim") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_undim)) }
-                    else OutlinedButton(onClick = { vm.c.scr.vdisplay("dim") }, enabled = !vm.c.scr.vdBusy) { Text(stringResource(R.string.vd_dim)) }
+                // Two global switches, both for ALL physical screens (no per-screen target).
+                // Virtual screen off: windows move to a virtual screen, physical screens go dark (screen-off/screen-on, no display arg).
+                // Power only: monitors' power is cut, any PC input wakes them (dim/undim). Dim is not offered while screen-off is on.
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PcCard(stringResource(R.string.vd_virt_off), stringResource(R.string.vd_virt_off_hint)) {
+                        Switch(checked = vm.c.scr.vdScreenOff,
+                            onCheckedChange = { vm.c.scr.vdisplay(if (it) "screen-off" else "screen-on") },
+                            enabled = !vm.c.scr.vdBusy && vm.c.scr.vdScreenOffAvailable)
+                    }
+                    PcCard(stringResource(R.string.vd_dim), stringResource(R.string.vd_dim_hint) + "\n\n" +
+                        stringResource(if (vm.c.scr.vdScreenOff) R.string.vd_dim_locked else R.string.vd_dim_free)) {
+                        Switch(checked = vm.c.scr.vdDimmed && !vm.c.scr.vdScreenOff,
+                            onCheckedChange = { vm.c.scr.vdisplay(if (it) "dim" else "undim") },
+                            enabled = !vm.c.scr.vdBusy && !vm.c.scr.vdScreenOff)
+                    }
+                    if (!vm.c.scr.vdScreenOffAvailable) Text(stringResource(R.string.vd_screen_off_need_driver), style = MaterialTheme.typography.bodySmall)
                 }
             }
+            items(pc, key = { "pc:" + it.name }) { sc -> Column { ScreenRow(screenLabel(sc), sc, sc.on, screenActions(vm, sc)) { toggle(sc) }
+                if (sc.name in open) ScreenInline(vm, sc) { open = open - sc.name } } }
             item { Spacer(Modifier.height(8.dp)); Text(stringResource(R.string.screens_agent), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
             if (agents.isEmpty()) item { Text(stringResource(R.string.screens_no_agent), style = MaterialTheme.typography.bodySmall) }
             agents.groupBy { it.profile ?: "default" }.toSortedMap().forEach { (prof, byProf) ->

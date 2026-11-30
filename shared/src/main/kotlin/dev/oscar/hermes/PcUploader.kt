@@ -48,19 +48,19 @@ class PcUploader(
     private var active = 0
     private val json = "application/json".toMediaType()
 
-    suspend fun read(src: AttachmentSource): Attachment {
+    suspend fun read(src: AttachmentSource, base: () -> String = this.base, key: () -> String? = this.key): Attachment {
         if (src.mime.startsWith("image/")) {
             try {
                 src.imageJpeg()?.let { return Attachment(src.name.substringBeforeLast('.') + ".jpg", true, "data:image/jpeg;base64," + encodeBase64(it)) }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { /* not decodable: send the file itself */ }
         }
-        return upload(src)
+        return upload(src, base, key)
     }
 
     /** Chunked, parallel (4 connections x 4 MB) upload through the relay: /upload/init, PUT /upload/<id>?offset=N, /upload/<id>/done. */
-    private suspend fun upload(src: AttachmentSource): Attachment {
-        val k = key() ?: throw ApiException(s(Str.err_set_key, emptyArray()))
-        val base = base().trimEnd('/')
+    private suspend fun upload(src: AttachmentSource, base0: () -> String, key0: () -> String?): Attachment {
+        val k = key0() ?: throw ApiException(s(Str.err_set_key, emptyArray()))
+        val base = base0().trimEnd('/')
         val name = src.name
         val http = OkHttpClient.Builder().readTimeout(120, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS).build()
         synchronized(this) { active++ }

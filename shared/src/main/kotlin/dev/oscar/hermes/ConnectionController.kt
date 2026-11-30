@@ -1,31 +1,32 @@
 package dev.oscar.hermes
 
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.ByteArrayOutputStream
-import java.util.UUID
+
+/** Where a confirmed scan candidate goes. */
+sealed class CandidateTarget {
+    /** A new host. [key] null or blank = the key of the host whose scan found the relay. */
+    data class NewHost(val name: String, val key: String? = null) : CandidateTarget()
+    /** Another address of an existing host (its key is kept). */
+    data class ExistingHost(val hostId: String) : CandidateTarget()
+}
+
+/**
+ * Facade over the hosts. [registry] owns the hosts; [connections] holds one [HostConnection] per host, and they all run
+ * in parallel. Members without a host id act on the active host ([active]), so single-host callers keep working.
+ */
 class ConnectionController(val hub: ChatController) {
     val store get() = hub.store
     val scope get() = hub.scope
@@ -33,36 +34,59 @@ class ConnectionController(val hub: ChatController) {
     val main get() = hub.main
     fun s(key: String, vararg a: Any): String = hub.s(key, *a)
 
-    var sessions by mutableStateOf<List<Session>>(emptyList())
-    /** Profiles found on the PC (name to description); cached so the menu works offline. */
-    var profiles by mutableStateOf(store.profileCache.ifEmpty { listOf("default").map { it to "" } })
-    fun profileNames() = profiles.map { it.first }
+    /** The hosts: the single source of truth for addresses and keys. */
+    val registry = HostRegistry(store)
+    /** One live connection per host, keyed by host id (observable). */
+    val connections = mutableStateMapOf<String, HostConnection>()
+    /** Stands in while no host exists; never registered. */
+    private val none = HostConnection(this, "")
 
-    /** Scan the PC for Hermes profiles (profiles.list over the relay). */
-    /** Fixed profile order: the user's saved order, then alphabetical; never by recent use. */
-    var profileOrder by mutableStateOf(store.profileOrder)
-    val orderedProfiles: List<Pair<String, String>> get() = profiles.sortedWith(
-        compareBy<Pair<String, String>> { p -> profileOrder.indexOf(p.first).let { if (it < 0) Int.MAX_VALUE else it } }.thenBy { it.first.lowercase() })
-    fun saveProfileOrder(names: List<String>) { profileOrder = names; store.profileOrder = names }
-    fun scanProfiles() = scope.launch {
-        runCatching {
-            val r = gateway().call("profiles.list", JSONObject())
-            val a = r.optJSONArray("profiles") ?: JSONArray()
-            val found = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { o ->
-                o.optString("name") to o.str("display_name").ifBlank { o.str("description") }
-            }.filter { it.first.isNotBlank() }
-            if (found.isNotEmpty()) { profiles = found; store.profileCache = found }
-        }.onFailure { platform.log("HermesRpc", "profiles.list: $it") }
+    init { syncHosts() }
+
+    /** Makes [connections] match the registry; a removed host's connection is stopped. */
+    fun syncHosts() {
+        val ids = registry.hosts().map { it.id }.toSet()
+        connections.keys.filter { it !in ids }.forEach { connections.remove(it)?.stop() }
+        ids.forEach { id -> if (id !in connections.keys) connections[id] = HostConnection(this, id) }
     }
-    // desktop-protocol state: one connection per profile
-    val gws = mutableMapOf<String, GatewayWs>()
-    val gwLock = Mutex()
+
+    /** The connection of [hostId], or null when the host is unknown. */
+    fun connection(hostId: String): HostConnection? = connections[hostId]
+
+    /** Connection of the selected host (the first host when none is selected). */
+    val active: HostConnection get() = registry.activeHostId?.let { connections[it] } ?: none
+
+    /** Starts every host's address race in parallel. */
+    fun startAll() { connections.values.toList().forEach { it.start() } }
+    /** Stops every host: cancels reconnects and closes its gateways. */
+    fun stopAll() { connections.values.toList().forEach { it.stop() } }
+
+    // ---------- profiles (active host) ----------
+    var sessions: List<Session>
+        get() = active.sessions
+        set(v) { active.sessions = v }
+    /** Profiles found on the PC (name to description); cached so the menu works offline. */
+    var profiles: List<Pair<String, String>>
+        get() = active.profiles
+        set(v) { active.profiles = v }
+    fun profileNames() = profiles.map { it.first }
+    /** Fixed profile order: the user's saved order, then alphabetical; never by recent use. */
+    var profileOrder: List<String>
+        get() = active.profileOrder
+        set(v) { active.profileOrder = v }
+    val orderedProfiles: List<Pair<String, String>> get() = active.orderedProfiles
+    fun saveProfileOrder(names: List<String>) = active.saveProfileOrder(names)
+    /** Scan the active host's Hermes profiles (profiles.list over the relay). */
+    fun scanProfiles() = active.scanProfiles()
+
+    // desktop-protocol state: the active host's gateways, one per profile
+    val gws: MutableMap<String, GatewayWs> get() = active.gws
+    val gwLock get() = active.gwLock
     val gw get() = gws[hub.profile]
 
-    /** Banner Cancel: stop waiting on the current request, drop reconnect attempts, and clear the banner. */
+    /** Banner Cancel: stop waiting on the current request, drop reconnect attempts on every host, and clear the banner. */
     fun cancelRequest() {
-        reconnectJobs.values.forEach { it.cancel() }
-        reconnectJobs.clear()
+        connections.values.forEach { it.cancelReconnects() }
         if (hub.cur.streaming) hub.msg.stop()
         hub.error = null; hub.offline = false; hub.status = null
     }
@@ -70,7 +94,7 @@ class ConnectionController(val hub: ChatController) {
     fun fail(e: Throwable) {
         hub.offline = (e as? ApiException)?.unreachable == true
         val m = e.message ?: e.toString()
-        if (store.servers.isEmpty()) { hub.error = s(Str.srv_none); return }   // no address to blame: say what to do
+        if (registry.hosts().all { it.addresses.isEmpty() }) { hub.error = s(Str.srv_none); return }   // no address to blame: say what to do
         // The gateway answers storage_unavailable when a session's stored creation receipt is missing (e.g. after an orphan reap).
         hub.error = if (m.contains("storage_unavailable")) s(Str.err_session_corrupt) + " (storage_unavailable)" else m
     }
@@ -80,203 +104,217 @@ class ConnectionController(val hub: ChatController) {
     fun localNet(): Pair<String, String?>? = platform.localNet()
     fun sameSubnet(a: String?, b: String?) = a != null && b != null && a.substringBeforeLast('.') == b.substringBeforeLast('.')
 
-    /** Race the user's saved servers and use the fastest that answers; remembers the winner. Only the saved list is tried: nothing discovered is used here. */
-    suspend fun pickRelay(): Boolean {
-        val key = store.apiKey ?: return false
-        val me = wifiIp()
-        val order = store.servers.filter { it.isNotBlank() }.distinct()
-        if (order.isEmpty()) { scanLan(key, me); return false }
-        // Probe every saved server at once and take the fastest one that answers. The current relay keeps the job unless
-        // another path is clearly faster (>40 ms), so two similar paths don't make the connection flap.
-        val ms: Map<String, Long> = coroutineScope {
-            order.map { u -> async {
-                val t0 = System.nanoTime()
-                if (runCatching { withTimeout(4000) { ApiClient(u, hub.profile, key).health() } }.isSuccess) u to (System.nanoTime() - t0) / 1_000_000 else null
-            } }.awaitAll().filterNotNull().toMap()
-        }
-        val fastest = ms.minByOrNull { it.value }
-        if (fastest != null) {
-            order.forEach { pathOk[it] = ms.containsKey(it) }
-            // The list order wins among paths that are about as fast as the fastest (within 40 ms).
-            val u = order.first { ms[it] != null && ms[it]!! <= fastest.value + 40 }
-            if (store.activeRelay != u) { store.activeRelay = u; gws.values.forEach { it.close() }; gws.clear(); hub.chats.forEach { it.liveId = null } }
-            if (me != null) scope.launch { learnLan(u, key, me) }
-            return true
-        }
-        scanLan(key, me)     // only lists candidates; the user confirms them in Settings
-        return false
-    }
+    /** Races the active host's addresses and keeps the fastest that answers (see [HostConnection.pickAddress]). Nothing discovered is used. */
+    suspend fun pickRelay(): Boolean = active.pickAddress()
 
     /** Connected through [via]: ask the PC for its LAN addresses; the one on our Wi-Fi subnet is offered as a candidate, never added. */
-    var lanLearnedFor: String? = null
-    suspend fun learnLan(via: String, key: String, me: String) {
-        if (lanLearnedFor == me) return
-        val ip = runCatching { withTimeout(5000) { ApiClient(via, hub.profile, key).lanIps() } }.getOrNull()?.firstOrNull { sameSubnet(it, me) } ?: return
-        lanLearnedFor = me
-        val url = "http://$ip:8643"
-        if (url !in store.servers) probeRelay(url, key, 3000)?.let { offer(url, it.optString("host")) }
-    }
+    suspend fun learnLan(via: String, key: String, me: String) = active.learnLan(via, key, me)
 
     /** The relay's /health object when [url] is a Hermes phone relay, else null. */
     suspend fun probeRelay(url: String, key: String, ms: Long): JSONObject? =
         runCatching { withTimeout(ms) { ApiClient(url, hub.profile, key).healthInfo() } }.getOrNull()?.takeIf { it.optString("relay") == "hermes-phone-relay" }
 
-    /** A relay found by scanning: its address and the PC's name (empty when the relay is too old to send one). */
-    data class Candidate(val url: String, val host: String)
+    // ---------- scan candidates (never added without confirmation) ----------
+    /** A relay found by scanning: its address, the PC's name (empty when the relay is too old to send one) and the id of the host whose key found it. */
+    data class Candidate(val url: String, val host: String, val foundBy: String? = null)
     /** Relays found by scanning, listed in Settings. Nothing here is saved until the user confirms it. */
     var candidates by mutableStateOf<List<Candidate>>(emptyList())
     var scanning by mutableStateOf(false)
-    private fun offer(url: String, host: String) {
-        if (url in store.servers || candidates.any { it.url == url }) return
-        candidates = candidates + Candidate(url, host.trim())
+
+    /** Offers a scanned relay. Addresses a host already has, and duplicates, are ignored. */
+    fun offer(url: String, host: String, foundBy: String? = null) {
+        val u = normalizeUrl(url)
+        if (registry.hostOfAddress(u) != null || candidates.any { it.url == u }) return
+        candidates = candidates + Candidate(u, host.trim(), foundBy)
     }
     fun dismissCandidate(url: String) { candidates = candidates.filterNot { it.url == url } }
 
-    /** Neither saved server answers (or the list is empty) and we're on Wi-Fi: scan our /24 and the gateway for relays, at most once a minute. Lists candidates only. */
-    var lastScan = 0L
-    suspend fun scanLan(key: String, me: String?) {
-        if (me == null || System.currentTimeMillis() - lastScan < 60_000) return
-        lastScan = System.currentTimeMillis()
-        val base = me.substringBeforeLast('.')
-        val ips = ((1..254).map { "$base.$it" } + listOfNotNull(localNet()?.second)).filter { it != me }.distinct()
-        val found: List<Pair<String, JSONObject>> = withContext(Dispatchers.IO) {
-            val sem = Semaphore(48)
-            coroutineScope {
-                ips.map { ip -> async { sem.withPermit {
-                    val url = "http://$ip:8643"
-                    probeRelay(url, key, 900)?.let { url to it }
-                } } }.awaitAll().filterNotNull()
-            }
-        }
-        found.forEach { (url, h) -> offer(url, h.optString("host")) }
-    }
+    /** Scans the subnet with the active host's key, at most once a minute. Lists candidates only. */
+    suspend fun scanLan(key: String, me: String?) = active.scanLan(key, me)
 
     /** Settings "Scan network": look again now, ignoring the one-minute limit. Lists candidates only. */
     fun scanNow() = scope.launch {
-        val key = store.apiKey ?: run { hub.status = s(Str.err_set_key); return@launch }
-        lastScan = 0L; scanning = true
-        try { scanLan(key, wifiIp()) } finally { scanning = false }
+        if (active.apiKey().isBlank()) { hub.status = s(Str.err_set_key); return@launch }
+        scanning = true
+        try { active.scanNowLan() } finally { scanning = false }
     }
 
-    fun normUrl(u: String) = u.trim().trimEnd('/')
-    /** Saves a name for a server; a blank name removes it. Keyed by the normalised address. */
+    fun normUrl(u: String) = normalizeUrl(u)
+
+    /** Saves a name for an address (blank removes it). The address must belong to a host. */
     fun setServerNote(url: String, note: String) {
-        val u = normUrl(url)
-        val n = store.serverNotes().toMutableMap()
-        if (note.isBlank()) n.remove(u) else n[u] = note.trim()
-        store.setServerNotes(n)
+        val h = registry.hostOfAddress(url) ?: return
+        registry.setAddressNote(h.id, url, note.takeIf { it.isNotBlank() })
     }
 
-    /** The user confirmed a candidate. "Also active" puts it first in the list and reconnects through it. */
-    fun confirmCandidate(url: String, name: String, makeActive: Boolean) {
-        val u = normUrl(url)
-        candidates = candidates.filterNot { it.url == u }
-        val others = store.servers.filter { it != u }
-        store.servers = if (makeActive) listOf(u) + others else others + u
-        setServerNote(u, name)
-        testConnections(store.servers)
-        if (makeActive) {
-            store.activeRelay = null; gws.values.forEach { it.close() }; gws.clear(); hub.chats.forEach { it.liveId = null }
-            reconnect()
+    /**
+     * The user confirmed a candidate: it becomes a new host or another address of [target]. [alsoActive] puts it first
+     * in that host's list, selects the host and reconnects through it. Returns the host id, or null when the target is gone.
+     */
+    fun confirmCandidate(candidate: Candidate, target: CandidateTarget, alsoActive: Boolean, note: String? = null): String? {
+        val u = normalizeUrl(candidate.url)
+        candidates = candidates.filterNot { it.url == u || it.url == candidate.url }
+        val known = registry.hostOfAddress(u)
+        val hid: String = if (known != null) {
+            known.id
+        } else if (target is CandidateTarget.NewHost) {
+            val inherited = candidate.foundBy?.let { registry.host(it)?.apiKey }.orEmpty()
+            val key = target.key?.takeIf { it.isNotBlank() } ?: inherited
+            registry.addHost(target.name, key, listOf(Address(u))).id
+        } else {
+            val t = (target as CandidateTarget.ExistingHost).hostId
+            if (registry.host(t) == null) return null
+            registry.addAddress(t, u)
+            t
         }
+        note?.takeIf { it.isNotBlank() }?.let { registry.setAddressNote(hid, u, it) }
+        if (alsoActive) {
+            val others = registry.host(hid)?.addresses?.map { it.url }?.filter { it != u }.orEmpty()
+            registry.moveAddress(hid, listOf(u) + others)
+            registry.selectHost(hid)
+        }
+        syncHosts()
+        if (alsoActive) { connections[hid]?.closeGateways(); reconnect() }
+        return hid
     }
 
-    /** A hermes://pair link waiting for the user, because this app already has another PC or key. */
-    data class PairRequest(val url: String, val lan: String, val key: String)
-    var pendingPair by mutableStateOf<PairRequest?>(null)
+    /** Single-host form: adds the candidate to the active host (or, with no host yet, as a new host named [name]). */
+    fun confirmCandidate(url: String, name: String, makeActive: Boolean) {
+        val u = normalizeUrl(url)
+        val c = candidates.firstOrNull { it.url == u } ?: Candidate(u, "")
+        val target = registry.activeHostId?.let { CandidateTarget.ExistingHost(it) } ?: CandidateTarget.NewHost(name)
+        confirmCandidate(c, target, makeActive, name)
+    }
 
-    /** Applies a pair link at once when it is the first pairing or the same PC again; otherwise asks first. True = applied now. */
+    // ---------- pairing ----------
+    /** A hermes://pair link waiting for the user. [target] is the host whose key it would replace. */
+    data class PairRequest(val url: String, val lan: String, val key: String, val target: String? = null)
+    var pendingPair by mutableStateOf<PairRequest?>(null)
+    /** One-off UI notice as a string key (e.g. host_pair_auto_merged); the UI shows it and clears it. */
+    var notice by mutableStateOf<String?>(null)
+
+    /**
+     * A pair link whose key is a known host's joins that host as addresses; with no host yet it creates one. Any other
+     * key is asked first (new host / replace the key of the target host / cancel). True = applied now.
+     */
     fun requestPair(url: String, lan: String, key: String): Boolean {
         val u = normUrl(url); val l = normUrl(lan)
-        val sameKey = store.hasKey && store.apiKey == key
-        if (!store.hasKey || (sameKey && u in store.servers)) { saveSettings(listOf(u, l) + store.servers, key); return true }
-        pendingPair = PairRequest(u, l, key)
+        val urls = listOf(u, l).filter { it.isNotBlank() }
+        val k = key.trim()
+        val same = registry.hosts().firstOrNull { it.apiKey.isNotBlank() && it.apiKey == k }
+        if (same != null) { attachAddresses(same.id, urls); relinked(same.id); notice = "host_pair_auto_merged"; return true }
+        if (registry.hosts().isEmpty()) { relinked(registry.addHost("", k, urls.map { Address(it) }).id); return true }
+        val target = registry.hostOfAddress(u)?.id ?: registry.hostOfAddress(l)?.id ?: registry.activeHostId
+        pendingPair = PairRequest(u, l, k, target)
         return false
     }
-    /** The pair dialog's choice: [replace] makes this PC the only server; otherwise it goes in front of the saved ones. */
+
+    /** The pair dialog's choice: [replace] gives the target host this key (its addresses join it); otherwise the pair becomes a new host. */
     fun resolvePair(replace: Boolean) {
         val p = pendingPair ?: return
         pendingPair = null
-        saveSettings(listOf(p.url, p.lan) + (if (replace) emptyList() else store.servers), p.key)
+        val urls = listOf(p.url, p.lan).filter { it.isNotBlank() }
+        val target = p.target
+        if (replace && target != null && registry.host(target) != null) {
+            registry.setHostKey(target, p.key)
+            attachAddresses(target, urls)
+            relinked(target)
+        } else {
+            relinked(registry.addHost("", p.key, urls.map { Address(it) }).id)
+        }
     }
 
-    /** Keep the relay connection up (also in the background): reconnect with backoff, then re-sync every open chat. */
-    val reconnectJobs = mutableMapOf<String, kotlinx.coroutines.Job>()
+    /** The pair dialog's Cancel. */
+    fun cancelPair() { pendingPair = null }
+
+    /** Adds [urls] to [hostId] and puts them first, in order; each url is taken away from any other host first. */
+    private fun attachAddresses(hostId: String, urls: List<String>) {
+        for (h in registry.hosts()) if (h.id != hostId) urls.forEach { u -> if (h.addresses.any { it.url == u }) registry.removeAddress(h.id, u) }
+        urls.forEach { registry.addAddress(hostId, it) }
+        val rest = registry.host(hostId)?.addresses?.map { it.url }?.filter { it !in urls }.orEmpty()
+        registry.moveAddress(hostId, urls + rest)
+    }
+
+    /** After the hosts changed: sync the connections, close the host's gateways so they reconnect via its new order, reconnect. */
+    private fun relinked(hostId: String) {
+        syncHosts()
+        connections[hostId]?.closeGateways()
+        reconnect()
+    }
+
+    // ---------- host management (connection page) ----------
+    fun setHostName(hostId: String, name: String) = registry.renameHost(hostId, name)
+
+    /** Reorders the host's addresses (the first is preferred; the others are fallbacks). */
+    fun moveAddress(hostId: String, order: List<String>) = registry.moveAddress(hostId, order)
+
+    fun removeAddress(hostId: String, url: String) {
+        registry.removeAddress(hostId, url)
+        connections[hostId]?.closeGateways()
+    }
+
+    /**
+     * Moves every address of [fromId] to [toId] (after its own, with their notes), keeps [toId]'s key, then removes [fromId]
+     * with its caches and pins. Nothing is asked.
+     */
+    fun mergeHosts(fromId: String, toId: String) {
+        if (fromId == toId) return
+        val from = registry.host(fromId) ?: return
+        val to = registry.host(toId) ?: return
+        val toOrder = to.addresses.map { it.url }
+        from.addresses.forEach { a -> registry.addAddress(toId, a.url, a.note) }
+        registry.moveAddress(toId, toOrder + from.addresses.map { it.url })
+        if (registry.activeHostId == fromId) registry.selectHost(toId)
+        registry.removeHost(fromId)
+        syncHosts()
+        connections[toId]?.closeGateways()
+    }
+
+    /**
+     * Takes [url] out of [hostId] into a new host [newName] with [newKey] (blank = the same key). Returns the new host id,
+     * or null when [url] is not one of the host's addresses or it is the host's only address.
+     */
+    fun splitAddress(hostId: String, url: String, newName: String, newKey: String?): String? {
+        val src = registry.host(hostId) ?: return null
+        val u = normUrl(url)
+        val a = src.addresses.firstOrNull { it.url == u } ?: return null
+        if (src.addresses.size <= 1) return null
+        val key = newKey?.takeIf { it.isNotBlank() } ?: src.apiKey
+        registry.removeAddress(hostId, u)
+        val h = registry.addHost(newName, key, listOf(a))
+        syncHosts()
+        connections[hostId]?.closeGateways()
+        return h.id
+    }
+
+    // ---------- reconnect ----------
+    /** Keep the relay connection up (also in the background): per host, reconnect with backoff, then re-sync every open chat. */
+    val reconnectJobs get() = active.reconnectJobs
     var notifiedDrop = false
-    /** Profiles whose background reconnect gave up after 3 tries; resumed when the app comes to the foreground. */
-    val gaveUp = mutableSetOf<String>()
+    /** Profiles of the active host whose background reconnect gave up after 3 tries (see [HostConnection.gaveUp]). */
+    val gaveUp get() = active.gaveUp
     fun onForeground() {
         hub.msg.kickProcPoll()
-        if (gaveUp.isEmpty()) return
-        platform.keepAliveStart()
-        gaveUp.toList().forEach { gaveUp.remove(it); scheduleReconnect(it) }
-    }
-    fun scheduleReconnect(prof: String) {
-        if (!store.hasKey || reconnectJobs[prof]?.isActive == true) return
-        if (hub.chats.none { it.profile == prof && it.id != null } && prof != hub.profile) return
-        reconnectJobs[prof] = scope.launch {
-            var delayMs = 1500L
-            var bgFails = 0
-            while (true) {
-                kotlinx.coroutines.delay(delayMs)
-                if (runCatching { pickRelay(); gatewayFor(prof); resync(prof) }.isSuccess) {
-                    if (prof == hub.profile) { hub.offline = false; hub.error = null }
-                    notifiedDrop = false; return@launch
-                }
-                if (!notifiedDrop) {      // notify at the first failed retry (whether or not the app is open)
-                    notifiedDrop = true; platform.alert(s(Str.n_disconnected), s(Str.n_disconnected_text))
-                }
-                // In the background: 3 failed tries and we stop (no endless wake-ups); the foreground reconnects.
-                if (!platform.visible && ++bgFails >= 3) {
-                    gaveUp.add(prof)
-                    if (!notifiedDrop) { notifiedDrop = true; platform.alert(s(Str.n_disconnected), s(Str.n_disconnected_text)) }
-                    platform.keepAliveStop(); return@launch
-                }
-                delayMs = (delayMs * 2).coerceAtMost(60_000L)
-            }
+        for (h in connections.values.toList()) {
+            if (h.gaveUp.isEmpty()) continue
+            platform.keepAliveStart()
+            h.gaveUp.toList().forEach { h.gaveUp.remove(it); h.scheduleReconnect(it) }
         }
     }
+    fun scheduleReconnect(prof: String) = active.scheduleReconnect(prof)
 
-    /** After a (re)connect: re-attach every open chat of [prof]; a turn that finished meanwhile is reloaded. */
-    suspend fun resync(prof: String) {
-        val g = gatewayFor(prof)
-        for (c in hub.chats.filter { it.profile == prof && it.id != null && (it === hub.cur || it.dropped || it.streaming) }) {
-            runCatching {
-                val running = attach(g, c)
-                if (!running && (c.dropped || c.streaming)) { c.streaming = false; c.status = null; hub.msg.loadMessagesInto(c) }
-                else if (running) { c.streaming = true; c.status = s(Str.reconnected_running) }
-                c.dropped = false
-            }
-        }
-    }
+    /** After a (re)connect: re-attach every open chat of [prof] on the active host. */
+    suspend fun resync(prof: String) = active.resync(prof)
 
     // ---------- gateway connection ----------
     suspend fun gateway(): GatewayWs = gatewayFor(hub.profile)
 
-    suspend fun gatewayFor(prof: String): GatewayWs = gwLock.withLock {
-        gws[prof]?.takeIf { it.open }?.let { return it }
-        if (store.servers.isEmpty()) throw ApiException(s(Str.srv_none))
-        gws.remove(prof)?.close()
-        hub.chats.filter { it.profile == prof }.forEach { it.liveId = null }
-        lateinit var g: GatewayWs
-        g = GatewayWs(store.relayBase(), prof, store.apiKey ?: throw ApiException("Set the API key in Settings"),
-            onEvent = { t, sid, p -> scope.launch(main) { hub.engine.onEvent(prof, t, sid, p) } },
-            onServerRequest = { id, m, p -> scope.launch(main) { hub.msg.onServerRequest(g, id, m, p) } },
-            onClosed = { why -> scope.launch(main) {
-                if (gws[prof] !== g) return@launch      // replaced or closed on purpose
-                gws.remove(prof)
-                for (c in hub.chats.filter { it.profile == prof }) {
-                    c.liveId = null
-                    if (c.streaming) { c.dropped = true; c.status = s(Str.reconnecting) }
-                }
-                if (prof == hub.profile && hub.cur.streaming) why?.let { hub.error = it; hub.offline = true }
-                scheduleReconnect(prof)
-            } }, logger = { tag, msg -> platform.log(tag, msg) })
-        withContext(Dispatchers.IO) { g.connect() }
-        gws[prof] = g
-        if (prof == hub.profile && hub.proj.serverCommands.isEmpty()) scope.launch { hub.proj.loadCatalog() }
-        g
-    }
+    /** The active host's gateway for [prof]. */
+    suspend fun gatewayFor(prof: String): GatewayWs = active.gatewayFor(prof)
+
+    /** The gateway of host [hostId] for [prof]. */
+    suspend fun gatewayFor(hostId: String, prof: String): GatewayWs =
+        (connections[hostId] ?: throw ApiException(s(Str.srv_none))).gatewayFor(prof)
 
     /** Attach a chat to its live session (creates one for a new chat). Returns whether a turn is running. */
     suspend fun attach(g: GatewayWs, c: Chat): Boolean {
@@ -303,7 +341,7 @@ class ConnectionController(val hub: ChatController) {
         snap.optJSONObject("info")?.let { adoptServerModel(c, it) }
         val live = snap.getString("session_id").also { c.liveId = it }
         snap.optJSONArray("prompts")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { pr ->
-            scope.launch(main) { hub.engine.onEvent(c.profile, pr.optString("kind") + ".request", live, pr) } } }
+            scope.launch(main) { hub.engine.onEvent(c.hostId, c.profile, pr.optString("kind") + ".request", live, pr) } } }
         val running = snap.optBoolean("running")
         if (running) scope.launch(main) { c.streaming = true }
         return running
@@ -331,9 +369,10 @@ class ConnectionController(val hub: ChatController) {
     suspend fun ensureLive(g: GatewayWs, c: Chat = hub.cur): String { c.liveId?.let { return it }; attach(g, c); return c.liveId!! }
 
     // ---------- sessions ----------
-    /** App resumed / network back: make sure every profile with open chats is connected and in sync. */
+    /** App resumed / network back: make sure every host answers and every profile with open chats is in sync. */
     fun reconnect() {
-        if (!store.hasKey) return
+        if (registry.hosts().none { it.apiKey.isNotBlank() }) return
+        for (h in connections.values.toList()) if (h.hostId != active.hostId) scope.launch { h.pickAddress() }
         scope.launch {
             try { pickRelay(); hub.api().health(); hub.offline = false; hub.error = null
                 refreshSessions(); if (hub.proj.modelOptions == null) hub.proj.loadMeta()
@@ -342,6 +381,8 @@ class ConnectionController(val hub: ChatController) {
         }
     }
 
+    /** Deprecated: switches the global profile. No UI calls it any more; use ChatController.openSession(hostId, profile, null). */
+    @Deprecated("Use ChatController.openSession(hostId, profile, id) instead", ReplaceWith("hub.openSession(hub.activeHostId(), p, null)"))
     fun setProfileTo(p: String) {
         if (p == hub.profile) return
         // Other profiles' connections and chats stay open, so their running turns keep streaming.
@@ -352,7 +393,9 @@ class ConnectionController(val hub: ChatController) {
     }
 
     /** Stored session ids that are open in some client (phone, desktop, CLI) per profile, from the gateway's session.active_list. */
-    var liveKeys by mutableStateOf<Map<String, Set<String>>>(emptyMap())
+    var liveKeys: Map<String, Set<String>>
+        get() = active.liveKeys
+        set(v) { active.liveKeys = v }
 
     /** Tell the PC relay which chats this phone has open as tabs (re-sent on every change and every minute), so other devices can mark them active. */
     val tabReporter = scope.launch {
@@ -367,6 +410,7 @@ class ConnectionController(val hub: ChatController) {
         }
     }
 
+    /** Live ids: the gateways of every host plus the tabs of other devices (relay) and this phone's own tabs. */
     fun loadLive() = scope.launch {
         val remote: Map<String, Set<String>> = withContext(Dispatchers.IO) {
             runCatching {
@@ -375,15 +419,9 @@ class ConnectionController(val hub: ChatController) {
                     .groupBy({ it.optString("profile") }, { it.optString("id") }).mapValues { it.value.toSet() }
             }.getOrDefault(emptyMap())
         }
-        val profs = (hub.proj.expandedProfiles + hub.profile).toList()
-        val res = profs.map { p -> async {
-            p to runCatching { withTimeout(8000) {
-                val a = gatewayFor(p).call("session.active_list", JSONObject()).optJSONArray("sessions") ?: JSONArray()
-                (0 until a.length()).mapNotNull { a.optJSONObject(it)?.takeIf { o -> o.optString("status") != "idle" }?.optString("session_key")?.ifBlank { null } }.toSet()  // idle = merely kept alive (e.g. by context probes), not in use
-            } }.getOrNull() } }.awaitAll()
         val own = hub.tabs.toList().filter { it.id != null }.groupBy({ it.profile }, { it.id!! }).mapValues { it.value.toSet() }
-        val gw = res.mapNotNull { (p, s) -> s?.let { p to it } }.toMap()
-        liveKeys = (gw.keys + remote.keys + own.keys).associateWith { p -> gw[p].orEmpty() + remote[p].orEmpty() + own[p].orEmpty() }
+        val extra = (remote.keys + own.keys).associateWith { p -> remote[p].orEmpty() + own[p].orEmpty() }
+        active.loadLive((hub.proj.expandedProfiles + hub.profile).toList(), extra)
     }
 
     fun refreshSessions() = scope.launch {
@@ -395,7 +433,7 @@ class ConnectionController(val hub: ChatController) {
         try {
             // Sessions and the project tree load in parallel and are applied together, so the list never
             // shows everything under Home first and re-sorts into projects a moment later.
-            val (ss, pj) = kotlinx.coroutines.coroutineScope {
+            val (ss, pj) = coroutineScope {
                 val a = async { hub.api().sessions() }
                 val b = async { runCatching { hub.proj.fetchProjects(gateway()) }.onFailure { platform.log("HermesRpc", "loadProjects: $it") }.getOrNull() }
                 a.await() to b.await()
@@ -404,6 +442,7 @@ class ConnectionController(val hub: ChatController) {
             sessions = ss; hub.offline = false; hub.error = null
             if (pj != null) { hub.proj.projects = pj.first; hub.proj.activeProject = pj.second; hub.proj.saveSnap(prof, ss, pj.first, pj.second) }
             hub.currentId?.let { id -> sessions.find { it.id == id }?.title?.let { hub.currentTitle = it } }
+            hub.fillTabTitles(hub.activeHostId())
         } catch (e: Exception) { fail(e) } finally { hub.loading = false }
         hub.proj.loadSessionCtx()
     }
@@ -415,17 +454,23 @@ class ConnectionController(val hub: ChatController) {
         try {
             val c = hub.cur
             if (c.id != null && !c.streaming) hub.msg.loadMessagesInto(c)
-            if (c.id != null) { runCatching { ensureLive(gatewayFor(c.profile), c) }; hub.loadChatCtx(c) }
+            if (c.id != null) { runCatching { ensureLive(gatewayFor(c.hostId, c.profile), c) }; hub.loadChatCtx(c) }
             refreshSessions().join()
         } finally { chatRefreshing = false }
     }
 
-    /** One probed path to the PC relay (test-connection feedback). */
+    // ---------- probing ----------
+    /** One probed path to a host's relay (test-connection feedback). */
     data class Probe(val label: String, val url: String, val ok: Boolean, val ms: Long, val active: Boolean, val error: String)
-    var probes by mutableStateOf<List<Probe>>(emptyList())
-    var probing by mutableStateOf(false)
-    /** url -> reachable (absent = untested); drives the status dot of each server row. */
-    val pathOk = mutableStateMapOf<String, Boolean>()
+    /** Probes of the active host (see [HostConnection.probes]). */
+    var probes: List<Probe>
+        get() = active.probes
+        set(v) { active.probes = v }
+    var probing: Boolean
+        get() = active.probing
+        set(v) { active.probing = v }
+    /** url -> reachable for the active host's addresses (absent = untested); drives the status dot of each row. */
+    val pathOk get() = active.pathOk
     fun pathLabel(url: String): String {
         val h = runCatching { java.net.URI(url).host }.getOrNull() ?: return s(Str.path_other)
         val p = h.split('.').mapNotNull { it.toIntOrNull() }
@@ -436,30 +481,30 @@ class ConnectionController(val hub: ChatController) {
             else -> s(Str.path_other)
         }
     }
-    /** Probes every known path in parallel (main, LAN, gateway found on our subnet) and shows address, reachability, latency and the one in use. */
-    fun testConnections(servers: List<String>) = scope.launch {
-        val key = store.apiKey ?: run { hub.status = s(Str.err_set_key); return@launch }
-        probing = true; probes = emptyList()
-        try {
-            val gwUrl = localNet()?.second?.let { "http://$it:8643" }
-            val urls = (servers.map { it.trim().trimEnd('/') } + listOfNotNull(gwUrl)).filter { it.isNotBlank() }.distinct()
-            urls.forEach { pathOk.remove(it) }
-            val active = store.activeRelay
-            probes = coroutineScope {
-                urls.map { u -> async(Dispatchers.IO) {
-                    val t0 = platform.elapsedMs()
-                    val r = runCatching { withTimeout(5000) { ApiClient(u, hub.profile, key).health() } }
-                    Probe(pathLabel(u), u, r.isSuccess, platform.elapsedMs() - t0, r.isSuccess && u == (active ?: urls.first()),
-                        r.exceptionOrNull()?.let { if (it is kotlinx.coroutines.TimeoutCancellationException) "timeout" else it.message.orEmpty() }.orEmpty())
-                } }.awaitAll()
-            }
-            probes.forEach { pathOk[it.url] = it.ok }
-        } finally { probing = false }
+
+    /** Probes [servers] of the active host (plus the gateway found on our subnet). */
+    fun testConnections(servers: List<String>) = scope.launch { active.probeNow(servers) }
+
+    /** Probes every host's addresses in parallel; each host fills its own probes. */
+    fun testConnections() = scope.launch {
+        coroutineScope { connections.values.toList().map { h -> async { h.probeNow(h.addressUrls()) } }.awaitAll() }
     }
 
+    /**
+     * Settings save for the active host: [servers] become its addresses (in that order) and [key], when not blank, its key.
+     * With no host yet, one is created.
+     */
     fun saveSettings(servers: List<String>, key: String?) {
-        store.servers = servers; store.activeRelay = null; if (!key.isNullOrBlank()) store.apiKey = key
-        gws.values.forEach { it.close() }; gws.clear(); hub.chats.forEach { it.liveId = null }
+        val urls = servers.map { normUrl(it) }.filter { it.isNotEmpty() }.distinct()
+        val hid = registry.activeHostId ?: registry.addHost("", key.orEmpty(), emptyList()).id
+        if (!key.isNullOrBlank()) registry.setHostKey(hid, key)
+        val current = registry.host(hid)?.addresses?.map { it.url }.orEmpty()
+        current.filter { it !in urls }.forEach { registry.removeAddress(hid, it) }
+        urls.filter { it !in current }.forEach { registry.addAddress(hid, it) }
+        registry.moveAddress(hid, urls)
+        registry.setActiveAddress(hid, null)
+        syncHosts()
+        connections[hid]?.closeGateways(); hub.chats.forEach { it.liveId = null }
         scope.launch {
             try {
                 pickRelay(); hub.api().health(); hub.api().sessions()

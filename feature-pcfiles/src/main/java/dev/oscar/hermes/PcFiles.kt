@@ -73,7 +73,9 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
             finally { busy = false }
         }
     }
-    LaunchedEffect(Unit) { load((if (pick) start else vm.c.pc.filesPath).orEmpty(), fallback = true) }
+    // Keyed by the active host: switching host reloads the browser from that host's home, never another host's folder.
+    val hid = vm.c.activeHostId()
+    LaunchedEffect(hid) { load((if (pick) start else vm.c.pc.filesPath).orEmpty(), fallback = true) }
     BackHandler(asPage && path.isNotEmpty()) { load(parent ?: "") }
 
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
@@ -126,7 +128,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
                     }
                 }
             }
-            if (asPage) ChatTabs(vm, onList = true)
+            if (asPage) { ChatTabs(vm, onList = true); HostNameLine(vm) }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             err?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp)) }
             val shown = if (pick) items.filter { it.dir } else items

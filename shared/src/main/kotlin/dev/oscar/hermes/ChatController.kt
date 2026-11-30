@@ -59,17 +59,13 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     /** Switch to an open tab (switches profile too if the tab belongs to another one). */
     fun switchTo(c: Chat) {
         if (c.page != null) { activePage = c; pageEntered(c.page!!, true); return }
-        if (c.profile != profile) {
-            profile = c.profile; store.profile = c.profile
-            proj.serverCommands = emptyList(); proj.projects = emptyList(); conn.refreshSessions(); proj.loadMeta()
-        }
         cur = c; c.unread = false; activePage = null; seen()
         if (c.id != null) scope.launch {
             // Reload the transcript whenever a tab is opened (not just the first time): a turn that finished
             // elsewhere (e.g. the desktop) never delivered message.complete to a background tab, so its
             // MEDIA: lines would only be copied to the outbox here. sendMedia() is deduped per session+path.
             if (!c.streaming) msg.loadMessagesInto(c)
-            runCatching { conn.ensureLive(conn.gatewayFor(c.profile), c) }
+            runCatching { conn.ensureLive(conn.gatewayFor(c.hostId, c.profile), c) }
             loadChatCtx(c)
             if (c === cur) msg.kickProcPoll(c)
         }
@@ -78,7 +74,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     /** Context used/max of a chat from the PC (session.stats), on first entry and on refresh. */
     suspend fun loadChatCtx(c: Chat) {
         val sid = c.liveId ?: return
-        runCatching { withTimeout(8000) { val g = conn.gatewayFor(c.profile)
+        runCatching { withTimeout(8000) { val g = conn.gatewayFor(c.hostId, c.profile)
             val r = g.call("session.stats", JSONObject().put("session_id", sid))
             conn.applyUsage(c, r)
             // A new chat has no session id yet, and an agent not built yet reports no context; the
@@ -131,18 +127,32 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     fun queueMsg(text: String) { val t = text.trim(); if (t.isNotEmpty()) cur.queue.add(t) }
     fun drainQueue(c: Chat) { if (!c.streaming && c.queue.isNotEmpty()) msg.sendMessage(c.queue.removeAt(0), emptyList(), c) }
 
-    /** Chats with a turn running (for the session list). */
-    fun busyIds(): Set<String> = chats.filter { it.streaming && it.profile == profile }.mapNotNull { it.id }.toSet()
+    /** Host the legacy single-host calls act on (the selected host). */
+    fun activeHostId(): String = conn.registry.activeHostId.orEmpty()
+    /** A chat's host; chats made before the host was known (hostId "") belong to the active host. */
+    fun Chat.host(): String = hostId.ifEmpty { activeHostId() }
 
-    fun chatFor(profile: String, id: String?, title: String? = null): Chat =
-        (if (id != null) chats.find { it.profile == profile && it.id == id } else null)
-            ?: Chat(profile, id, title).initModel().also { chats.add(it); if (chats.size > 30) chats.removeAll { c -> !c.streaming && c !== cur && c !== it && chats.indexOf(c) < 10 } }
+    /** Chats with a turn running on the active host for the current profile (legacy). */
+    fun busyIds(): Set<String> = busyIds(activeHostId(), profile)
+
+    /** Chats with a turn running on [hostId] for [profile]. */
+    fun busyIds(hostId: String, profile: String): Set<String> =
+        chats.filter { it.streaming && it.host() == hostId && it.profile == profile }.mapNotNull { it.id }.toSet()
+
+    /** Chat for (hostId, profile, id); id null always creates a new chat. Same profile name + session id on two hosts = two chats. */
+    fun chatFor(hostId: String, profile: String, id: String?, title: String? = null): Chat =
+        (if (id != null) chats.find { it.host() == hostId && it.profile == profile && it.id == id } else null)
+            ?: Chat(profile, id, title, hostId).initModel().also { chats.add(it); if (chats.size > 30) chats.removeAll { c -> !c.streaming && c !== cur && c !== it && chats.indexOf(c) < 10 } }
+
+    /** Legacy: chat on the active host. */
+    fun chatFor(profile: String, id: String?, title: String? = null): Chat = chatFor(activeHostId(), profile, id, title)
     // Model and effort belong to the current chat. The last choice per profile is the default for new chats.
     var model: String get() = cur.model; set(v) { cur.model = v }
     var effort: String get() = cur.effort; set(v) { cur.effort = v }
     /** Give a chat its model: the one saved for that session, else the last one picked in this profile. */
     fun fresh(p: String, id: String? = null, title: String? = null): Chat = Chat(p, id, title).initModel()
     fun Chat.initModel(): Chat = apply {
+        if (hostId.isEmpty()) hostId = activeHostId()
         model = id?.let { store.sessionModel(it) } ?: store.modelFor(profile)
         effort = id?.let { store.sessionEffort(it) } ?: store.effortFor(profile)
     }
@@ -165,16 +175,21 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
         override fun sendMedia(c: Chat, rawText: String) = this@ChatController.msg.sendMedia(c, rawText)
         override fun adoptServerModel(c: Chat, info: JSONObject) = this@ChatController.conn.adoptServerModel(c, info)
         override suspend fun gateway(profile: String) = conn.gatewayFor(profile)
+        override val activeHostId: String get() = this@ChatController.activeHostId()
+        override suspend fun gatewayOf(c: Chat) = conn.gatewayFor(c.hostId, c.profile)
+        override suspend fun gatewayCallOf(c: Chat, method: String, params: JSONObject) = conn.gatewayFor(c.hostId, c.profile).call(method, params)
+        override fun relayFor(hostId: String): RelayClient = this@ChatController.relayFor(hostId)
         override suspend fun ensureLive(g: GatewayWs, c: Chat) = this@ChatController.conn.ensureLive(g, c)
         override fun fail(e: Throwable) = this@ChatController.conn.fail(e)
         override fun noteSent(text: String, atts: List<Attachment>) { msg.lastSent = text to atts }
         override fun respond(reqId: String, result: JSONObject) { conn.gw?.respond(reqId, result) }
         override fun saveReplyStat(sid: String, text: String, v: List<Float?>) { store.setReplyStat(sid, text, v); msg.pushReplyStats(sid) }
         override suspend fun gatewayCall(profile: String, method: String, params: JSONObject) = conn.gatewayFor(profile).call(method, params)
-        override suspend fun uploadFile(path: String): Attachment? = withContext(Dispatchers.IO) {
+        override suspend fun uploadFile(path: String, hostId: String): Attachment? = withContext(Dispatchers.IO) {
             if (!this@ChatController.hotfix.attachments) throw ApiException(s(Str.attachments_disabled))
             val src = platform.openFile(path) ?: return@withContext null
-            this@ChatController.pc.uploader.read(src)
+            // The file goes to the relay of the chat's own host (with that host's key), not the active host.
+            this@ChatController.pc.uploader.read(src, { this@ChatController.relayBaseOf(hostId) }, { this@ChatController.relayKeyOf(hostId) })
         }
     }, scope) }
     fun s(key: String, vararg a: Any): String = platform.string(key, *a)
@@ -189,7 +204,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     var liveId: String? get() = cur.liveId; set(v) { cur.liveId = v }
     var generation: Int get() = cur.generation; set(v) { cur.generation = v }
     var revision: Int get() = cur.revision; set(v) { cur.revision = v }
-    fun api() = ApiClient(store.relayBase(), profile, store.apiKey ?: throw ApiException(s(Str.err_set_key)))
+    fun api(): ApiClient = apiFor(activeHostId(), profile)
 
 
     var clock by mutableStateOf(store.clock.also { Formats.clock = it; Formats.is24h = { platform.is24h() } })
@@ -249,7 +264,8 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     }
 
     val deviceId: String by lazy { platform.deviceId }
-    val relay = RelayClient({ store.relayBase() }, { store.apiKey }, { s(Str.err_set_key) })
+    /** Relay of the active host (legacy single-host calls). */
+    val relay: RelayClient get() = relayFor(activeHostId())
     fun relayJson(method: String, path: String, body: String?): String? = relay.json(method, path, body)
     fun relayCall(method: String, path: String): String? = relay.call(method, path)
 
@@ -257,7 +273,17 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
 
     val relayHttp get() = relay.http
 
-    fun apiFor(prof: String) = ApiClient(store.relayBase(), prof, store.apiKey ?: throw ApiException(s(Str.err_set_key)))
+    fun apiFor(prof: String): ApiClient = apiFor(activeHostId(), prof)
+
+    /** Relay client for one host (its active address and its own key). */
+    private val relayCache = HashMap<String, RelayClient>()
+    fun relayFor(hostId: String): RelayClient = synchronized(relayCache) { relayCache.getOrPut(hostId) { RelayClient({ conn.registry.relayBase(hostId) }, { conn.registry.host(hostId)?.apiKey?.ifBlank { null } }, { s(Str.err_set_key) }) } }
+    /** Base URL and key of a host, for the few raw calls that are not on RelayClient. */
+    fun relayBaseOf(hostId: String = activeHostId()): String = conn.registry.relayBase(hostId)
+    fun relayKeyOf(hostId: String = activeHostId()): String? = conn.registry.host(hostId)?.apiKey?.ifBlank { null }
+
+    /** REST client for [prof] on one host; falls back to the legacy client when the host is unknown. */
+    fun apiFor(hostId: String, prof: String): ApiClient = conn.connection(hostId)?.api(prof) ?: ApiClient(relayBaseOf(hostId), prof, relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key)))
 
 
     val conn = ConnectionController(this)
@@ -290,21 +316,122 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     init { features.forEach { it.attach(this) } }
 
     /** Session pins ("profile<TAB>id"); a state list so the session list re-sorts at once. */
-    val sessPins = mutableStateListOf<String>().also { it.addAll(store.pinnedSessionKeys()) }
-    fun isSessPinned(profile: String, id: String): Boolean = "$profile\t$id" in sessPins
-    fun setSessPinned(profile: String, id: String, on: Boolean) {
-        val k = "$profile\t$id"
+    val sessPins = mutableStateListOf<String>().also { l ->
+        // Pins are "host<TAB>profile<TAB>id". Legacy "profile<TAB>id" pins belonged to the first host, so they move there.
+        val first = conn.registry.hosts().firstOrNull()?.id.orEmpty()
+        l.addAll(store.pinnedSessionKeys().map { k -> if (k.count { it.code == 9 } >= 2) k else first + Char(9) + k })
+    }
+    init { if (cur.hostId.isEmpty()) cur.hostId = activeHostId() }
+    /** Profile expansion, keyed "hostId|profile". Default: the active profile of the active host is expanded. */
+    var expandedProfiles by mutableStateOf<Set<String>>(setOf(activeHostId() + "|" + profile))
+    fun toggleProfile(hostId: String, profile: String) {
+        val k = hostId + "|" + profile
+        expandedProfiles = if (k in expandedProfiles) expandedProfiles - k else expandedProfiles + k
+    }
+    /** Hosts shown collapsed. Every other host, including new ones, is expanded (default). Memory only. */
+    val collapsedHosts = mutableStateListOf<String>()
+    val expandedHosts: Set<String> get() = conn.registry.hosts().map { it.id }.filter { it !in collapsedHosts }.toSet()
+    fun toggleHost(hostId: String) { if (hostId in collapsedHosts) collapsedHosts.remove(hostId) else collapsedHosts.add(hostId) }
+
+    /** Sessions last loaded per "hostId|profile", for every host. */
+    val hostSessions = mutableStateMapOf<String, List<Session>>()
+    /** Projects last loaded per "hostId|profile", for every host and profile. */
+    val hostProjects = mutableStateMapOf<String, List<Project>>()
+    /** Projects of [profile] on [hostId]: the loaded tree, else the cached one (offline hosts). */
+    fun projectsOf(hostId: String, profile: String): List<Project> =
+        hostProjects["$hostId|$profile"] ?: proj.loadSnap(profile, hostId)?.second.orEmpty()
+    /** Profiles of a host: from its live connection, else the cached list. */
+    fun profilesOf(hostId: String): List<String> =
+        (conn.connection(hostId)?.profiles?.map { it.first } ?: store.profileCache(hostId).map { it.first }).ifEmpty { listOf("default") }
+    /** Sessions of every profile of [hostId]. Offline hosts keep the list loaded last. */
+    fun sessionsOf(hostId: String): List<SessionItem> = profilesOf(hostId).flatMap { p ->
+        val list = hostSessions["$hostId|$p"] ?: if (hostId == activeHostId() && p == profile) conn.sessions else emptyList()
+        list.map { SessionItem(hostId, p, it) }
+    }
+    /** Derived view for the sessions page: host -> profile -> projects and sessions, with host status. */
+    val hostGroups: List<HostGroup> get() = conn.registry.hosts().map { h ->
+        val status = conn.connection(h.id)?.status ?: HostStatus.OFFLINE
+        val sessions = sessionsOf(h.id)
+        HostGroup(h, status, profilesOf(h.id).map { p ->
+            ProfileGroup(p, projectsOf(h.id, p), sessions.filter { it.profile == p })
+        }, status == HostStatus.OFFLINE)
+    }
+
+    /** Shows a chat of (hostId, profile, id). Unlike the legacy path, the global profile is not changed. */
+    fun openSession(hostId: String, profile: String, id: String?, title: String? = null): Chat {
+        val c = chatFor(hostId, profile, id, title)
+        if (title != null) c.title = title
+        cur = c; addTab(c); activePage = null; seen()
+        fillTabTitles(hostId)
+        if (id != null) scope.launch {
+            if (!c.streaming) msg.loadMessagesInto(c)
+            runCatching { conn.ensureLive(conn.gatewayFor(hostId, profile), c) }
+            loadChatCtx(c)
+            if (c === cur) msg.kickProcPoll(c)
+        }
+        return c
+    }
+
+    /** Reloads one host's sessions for each of its profiles, in parallel. An unreachable host is marked offline and keeps its last list. */
+    fun refreshHost(hostId: String) = scope.launch {
+        val hc = conn.connection(hostId) ?: return@launch
+        // pickAddress owns ONLINE/CONNECTING/OFFLINE (OFFLINE only after repeated failed rounds, see HostConnection).
+        if (!runCatching { hc.pickAddress() }.getOrDefault(false)) return@launch
+        // Each host's profile list comes from the host itself. Only the active host was scanned before,
+        // so other hosts kept the default-only list and their other profiles were never fetched.
+        hc.scanProfilesNow()
+        coroutineScope {
+            profilesOf(hostId).map { p ->
+                async {
+                    runCatching { apiFor(hostId, p).sessions() }.onSuccess { hostSessions["$hostId|$p"] = it }
+                    // Projects come from the profile's own gateway; a failed load keeps the cached tree.
+                    runCatching { proj.fetchProjects(conn.gatewayFor(hostId, p)) }.onSuccess { (list, act) ->
+                        hostProjects["$hostId|$p"] = list
+                        if (hostId == activeHostId() && p == profile) { proj.projects = list; proj.activeProject = act }
+                        proj.saveSnap(p, hostSessions["$hostId|$p"].orEmpty(), list, act, hostId)
+                    }
+                }
+            }.awaitAll()
+        }
+        fillTabTitles(hostId)
+    }
+    /** Gives open tabs of [hostId] that have no title the title of their session in the loaded session lists. */
+    fun fillTabTitles(hostId: String) {
+        tabs.toList().forEach { c ->
+            val id = c.id ?: return@forEach
+            if (c.page != null || c.host() != hostId || !c.title.isNullOrBlank()) return@forEach
+            val listed = hostSessions["$hostId|${c.profile}"]?.find { it.id == id }
+                ?: if (hostId == activeHostId() && c.profile == profile) conn.sessions.find { it.id == id } else null
+            listed?.title?.takeIf { it.isNotBlank() }?.let { c.title = it }
+        }
+    }
+    /** Reloads every host; the hosts run in parallel. */
+    fun refreshAll() { conn.registry.hosts().forEach { refreshHost(it.id) } }
+    fun isSessPinned(hostId: String, profile: String, id: String): Boolean = "$hostId\t$profile\t$id" in sessPins
+    /** Legacy: pin state on the active host. */
+    fun isSessPinned(profile: String, id: String): Boolean = isSessPinned(activeHostId(), profile, id)
+    fun setSessPinned(hostId: String, profile: String, id: String, on: Boolean) {
+        val k = "$hostId\t$profile\t$id"
         if (on) { if (k !in sessPins) sessPins.add(k) } else sessPins.remove(k)
         store.setPinnedSessionKeys(sessPins.toList())
     }
+    /** Legacy: pin on the active host. */
+    fun setSessPinned(profile: String, id: String, on: Boolean) = setSessPinned(activeHostId(), profile, id, on)
     init { openPage(if (store.hasKey) "sessions" else "settings", refresh = false) }
     init {
-        platform.watchNetwork({ scope.launch { if (store.hasKey) { delay(800); conn.pickRelay() }; if (offline) conn.reconnect() } }, { scope.launch { status = s(Str.network_changed) } })
+        platform.watchNetwork({ scope.launch { if (store.hasKey) { delay(800); conn.syncHosts(); conn.startAll(); conn.pickRelay(); refreshAll() }; if (offline) conn.reconnect() } }, { scope.launch { status = s(Str.network_changed) } })
         scope.launch { pc.inboxWatch() }
-        if (store.hasKey) scope.launch { conn.pickRelay(); conn.refreshSessions(); proj.loadMeta() }
+        if (store.hasKey) scope.launch { conn.syncHosts(); conn.startAll(); refreshAll(); conn.pickRelay(); conn.refreshSessions(); proj.loadMeta() }
         checkUpdates(manual = false)
     }
 }
+
+/** Sessions page model: one session of a host's profile. */
+data class SessionItem(val hostId: String, val profile: String, val session: Session)
+/** Sessions page model: a profile of a host with its projects and sessions. */
+data class ProfileGroup(val profile: String, val projects: List<Project>, val sessions: List<SessionItem>)
+/** Sessions page model: a host with its status and profiles. [offline] = the host did not answer. */
+data class HostGroup(val host: Host, val status: HostStatus, val profiles: List<ProfileGroup>, val offline: Boolean)
 
 /** Phone-side commands: name to description string key. */
 val SLASH_COMMANDS = listOf(

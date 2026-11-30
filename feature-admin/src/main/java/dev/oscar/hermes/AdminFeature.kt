@@ -27,6 +27,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -54,49 +58,113 @@ class AdminFeature : UiFeature {
     override fun pageEntered(kind: String) { if (kind == "admin") reloadKey++ }
     override fun close() {}
 
-    /** Cache key for one dashboard path of one profile (or of [ADMIN_ALL_PROFILES]). */
-    fun key(path: String, profile: String) = profile + "|" + path
+    /** Cache key for one dashboard path of one profile (or of [ADMIN_ALL_PROFILES]) on one host. */
+    fun key(path: String, profile: String, hostId: String) = hostId + "|" + profile + "|" + path
 
-    /** Fetch one section of [profile] unless it is cached and already good. [ADMIN_ALL_PROFILES] aggregates usage. */
-    internal suspend fun load(path: String, profile: String, force: Boolean = false) {
-        val k = key(path, profile)
+    /** Last profile picked on the Admin page, per host (memory only): the page opens on it again. */
+    private val lastProfile = HashMap<String, String>()
+    fun rememberProfile(hostId: String, profile: String) { lastProfile[hostId] = profile }
+
+    /** Profiles of [hostId] in the user's order: that host's own list, else its cache. Never the global profile. */
+    fun profilesOf(hostId: String): List<String> {
+        val ordered = hub.conn.connection(hostId)?.orderedProfiles?.map { it.first }.orEmpty()
+        return ordered.ifEmpty { hub.profilesOf(hostId) }
+    }
+
+    /** Page default for [hostId]: the last pick there, else ALL profiles of the host. */
+    fun defaultProfile(hostId: String): String = lastProfile[hostId] ?: ADMIN_ALL_PROFILES
+
+    /** Fetch one section of [profile] on [hostId] unless it is cached and already good. [ADMIN_ALL_PROFILES] merges every profile. */
+    internal suspend fun load(path: String, profile: String, hostId: String, force: Boolean = false) {
+        val k = key(path, profile, hostId)
         if (!force && data[k]?.ok == true) return
         loadingPath = path
         try {
-            data[k] = if (profile == ADMIN_ALL_PROFILES) usageAcrossProfiles() else api.get(path, profile)
+            data[k] = if (profile == ADMIN_ALL_PROFILES) aggregate(path, hostId) else api.get(path, profile, hostId)
         } finally { loadingPath = null }
     }
 
-    /** analytics/usage of every profile, merged client-side; profiles that fail are skipped and listed under "skipped". */
-    private suspend fun usageAcrossProfiles(): AdminResp {
-        val names = hub.conn.profileNames().ifEmpty { listOf(hub.profile) }
-        val parts = ArrayList<Pair<String, JSONObject>>()
+    /**
+     * [path] of every profile of [hostId], fetched in parallel and merged; every item carries its "profile".
+     * A profile that fails keeps its cached answer. With no cache it is skipped and named in the result's error text.
+     */
+    private suspend fun aggregate(path: String, hostId: String): AdminResp = coroutineScope {
+        val names = profilesOf(hostId).ifEmpty { listOf("default") }
+        val answers = names.map { p -> async { p to api.get(path, p, hostId) } }.awaitAll()
+        val parts = ArrayList<Pair<String, Any>>()
         val skipped = ArrayList<String>()
         var lastError: AdminResp? = null
-        for (p in names) {
-            val r = api.get("analytics/usage", p)
-            val o = if (r.ok) runCatching { r.obj() }.getOrNull() else null
-            if (o != null) parts.add(Pair(p, o)) else { skipped.add(p); lastError = r }
+        for ((p, r) in answers) {
+            val fresh = if (r.ok) parseJson(r.body) else null
+            if (fresh != null) {
+                data[key(path, p, hostId)] = r
+                parts.add(p to fresh)
+                continue
+            }
+            val cached = data[key(path, p, hostId)]?.takeIf { it.ok }?.let { parseJson(it.body) }
+            if (cached != null) parts.add(p to cached) else { skipped.add(p); lastError = r }
         }
-        if (parts.isEmpty()) return lastError ?: AdminResp(0, "", "")
-        return AdminResp(200, mergeUsage(parts.map { it.second }, skipped).toString())
+        if (parts.isEmpty()) return@coroutineScope lastError ?: AdminResp(0, "", "")
+        val merged: Any = if (path == "analytics/usage") mergeUsage(parts.mapNotNull { it.second as? JSONObject }, skipped)
+            else mergeSection(parts)
+        AdminResp(200, merged.toString(), skipped.joinToString(", "))
+    }
+
+    private fun parseJson(body: String): Any? = runCatching {
+        val t = body.trimStart()
+        if (t.startsWith("[")) JSONArray(t) else JSONObject(t)
+    }.getOrNull()
+
+    /** Arrays concatenate, objects merge key by key (nested objects get the profile in each key); items get their "profile". */
+    private fun mergeSection(parts: List<Pair<String, Any>>): Any {
+        if (parts.first().second is JSONArray) {
+            val out = JSONArray()
+            parts.forEach { (p, v) -> (v as? JSONArray)?.let { a -> for (i in 0 until a.length()) out.put(labelled(a.opt(i), p, "")) } }
+            return out
+        }
+        val out = JSONObject()
+        parts.forEach { (p, v) ->
+            val o = v as? JSONObject ?: return@forEach
+            for (k in o.keys().asSequence().toList()) {
+                when (val x = o.get(k)) {
+                    is JSONArray -> {
+                        val acc = out.optJSONArray(k) ?: JSONArray().also { out.put(k, it) }
+                        for (i in 0 until x.length()) acc.put(labelled(x.opt(i), p, k))
+                    }
+                    is JSONObject -> {
+                        val acc = out.optJSONObject(k) ?: JSONObject().also { out.put(k, it) }
+                        for (sk in x.keys().asSequence().toList()) acc.put("$sk ($p)", x.get(sk))
+                    }
+                    is Boolean -> out.put(k, out.optBoolean(k, false) || x)
+                    else -> if (out.optString(k).isBlank()) out.put(k, x)
+                }
+            }
+        }
+        return out
+    }
+
+    /** One merged item: objects get their "profile"; log lines (key "lines") get a "[profile] " prefix. */
+    private fun labelled(item: Any?, profile: String, key: String): Any? = when (item) {
+        is JSONObject -> item.put("profile", profile)
+        is String -> if (key == "lines") "[$profile] $item" else item
+        else -> item
     }
 
     /** Uncached GET of a section for [profile]: the per-profile switch state in the toggle dialog. */
-    internal suspend fun fetchFresh(path: String, profile: String): AdminResp = api.get(path, profile)
+    internal suspend fun fetchFresh(path: String, profile: String, hostId: String): AdminResp = api.get(path, profile, hostId)
 
-    /** name -> enabled for every item of one section of one profile; remembered so dialogs open instantly and later dialogs of the same profile need no fetch. */
+    /** name -> enabled for every item of one section of one profile on one host; remembered so dialogs open instantly and later dialogs of the same profile need no fetch. */
     private val stateCache = HashMap<String, Map<String, Boolean>>()
-    internal fun cachedStates(path: String, profile: String): Map<String, Boolean>? = stateCache["$path|$profile"]
+    internal fun cachedStates(path: String, profile: String, hostId: String): Map<String, Boolean>? = stateCache["$hostId|$path|$profile"]
 
-    /** Fetches (and caches) the states; null on failure. */
-    internal suspend fun fetchStates(path: String, profile: String): Pair<Map<String, Boolean>?, AdminResp> {
-        val r = api.get(path, profile)
+    /** Fetches (and caches) the states of [hostId]; null on failure. */
+    internal suspend fun fetchStates(path: String, profile: String, hostId: String): Pair<Map<String, Boolean>?, AdminResp> {
+        val r = api.get(path, profile, hostId)
         if (!r.ok) return null to r
         val a = runCatching { r.arr() }.getOrNull() ?: return null to r
         val m = HashMap<String, Boolean>()
         for (i in 0 until a.length()) a.optJSONObject(i)?.let { o -> val n = o.optString("name"); if (n.isNotBlank()) m[n] = o.optBoolean("enabled") }
-        stateCache["$path|$profile"] = m
+        stateCache["$hostId|$path|$profile"] = m
         return m to r
     }
     internal fun bumpReload() { reloadKey++ }
@@ -105,16 +173,48 @@ class AdminFeature : UiFeature {
      * Enables/disables one skill (skills/toggle) or toolset (tools/toolsets/<name>) on the PC for [profile].
      * On success the cached section of that profile is dropped, so the list refetches on screen.
      */
-    internal suspend fun setEnabled(isSkill: Boolean, name: String, profile: String, enabled: Boolean, reload: Boolean = true): AdminResp {
-        val r = if (isSkill) api.put("skills/toggle", profile, JSONObject().put("name", name).put("enabled", enabled))
-            else api.put("tools/toolsets/" + name, profile, JSONObject().put("enabled", enabled))
+    internal suspend fun setEnabled(isSkill: Boolean, name: String, profile: String, enabled: Boolean, hostId: String, reload: Boolean = true): AdminResp {
+        val r = if (isSkill) api.put("skills/toggle", profile, JSONObject().put("name", name).put("enabled", enabled), hostId)
+            else api.put("tools/toolsets/" + name, profile, JSONObject().put("enabled", enabled), hostId)
         if (r.ok) {
-            data.remove(key(if (isSkill) "skills" else "tools/toolsets", profile))
-            (stateCache[(if (isSkill) "skills" else "tools/toolsets") + "|" + profile] as? MutableMap<String, Boolean>)?.put(name, enabled)
+            val sec = if (isSkill) "skills" else "tools/toolsets"
+            data.remove(key(sec, profile, hostId))
+            data.remove(key(sec, ADMIN_ALL_PROFILES, hostId))
+            (stateCache["$hostId|$sec|$profile"] as? MutableMap<String, Boolean>)?.put(name, enabled)
             if (reload) reloadKey++
         }
         return r
     }
+
+    /** Installed plugins per profile ("hostId|profile"), each labelled with its profile; a failed profile keeps its last list. */
+    private val pluginsByProfile = mutableStateMapOf<String, List<JSONObject>>()
+    /** Profile -> error of the last plugins fetch that failed for it. */
+    val pluginsErrors = mutableStateMapOf<String, String>()
+    var pluginsAllBusy by mutableStateOf(false)
+        private set
+
+    /** Merged plugin list of the ALL view; null until at least one profile has answered. */
+    fun pluginsAll(hostId: String, profiles: List<String>): List<JSONObject>? =
+        if (profiles.none { pluginsByProfile.containsKey(hostId + "|" + it) }) null
+        else profiles.flatMap { pluginsByProfile[hostId + "|" + it].orEmpty() }
+
+    /** Loads the installed plugins of every profile in parallel (the ALL view of the plugins section). */
+    suspend fun loadPluginsAll(hostId: String, profiles: List<String>) {
+        pluginsAllBusy = true
+        pluginsErrors.clear()
+        try {
+            coroutineScope {
+                profiles.map { p -> async { p to fetchPluginsOf(hostId, p) } }.awaitAll().forEach { (p, res) ->
+                    res.onSuccess { list -> pluginsByProfile[hostId + "|" + p] = list.map { JSONObject(it.toString()).put("profile", p) } }
+                        .onFailure { e -> pluginsErrors[p] = e.message ?: e.javaClass.simpleName }
+                }
+            }
+        } finally { pluginsAllBusy = false }
+    }
+
+    private suspend fun fetchPluginsOf(hostId: String, profile: String): Result<List<JSONObject>> = try {
+        Result.success(hub.skp.fetchPlugins(hostId, profile))
+    } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
 
     /** Forget everything and refetch (refresh button / pull). */
     fun refresh() { data.clear(); reloadKey++ }
@@ -135,8 +235,7 @@ class AdminFeature : UiFeature {
 
 val ChatController.admin: AdminFeature get() = feature<AdminFeature>()!!
 
-/** Usage-selector sentinels; profile names cannot contain '*', so they never clash with a real profile. */
-internal const val ADMIN_CURRENT_PROFILE = "*current*"
+/** "All profiles" view sentinel: never sent to the relay; profile names cannot contain '*', so it never clashes with a real profile. */
 internal const val ADMIN_ALL_PROFILES = "*all*"
 
 private val USAGE_TOTAL_KEYS = listOf("total_input", "total_output", "total_cache_read", "total_reasoning",

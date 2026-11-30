@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 /** Title of every Settings page group (core groups plus the "screens" group that the PC feature adds). */
 val settingsGroupTitles: Map<String, Int> = mapOf(
     "conn" to R.string.connection, "look" to R.string.appearance, "chat" to R.string.ctx_title,
-    "model" to R.string.default_models, "screens" to R.string.vdisplay, "modules" to R.string.modules,
+    "model" to R.string.default_models, "screens" to R.string.pc, "modules" to R.string.modules,
     "upd" to R.string.updates, "about" to R.string.about, "assets" to R.string.assets, "push" to R.string.pushui_title)
 
 private val settingsGroupIcons: Map<String, ImageVector> = mapOf(

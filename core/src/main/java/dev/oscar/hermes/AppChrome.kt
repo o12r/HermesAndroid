@@ -130,14 +130,23 @@ fun Banner(vm: ChatViewModel) {
 @Composable
 fun ProfileMenu(vm: ChatViewModel) {
     var open by remember { mutableStateOf(false) }
+    // Profiles of the active host only; picking one opens a chat on that host (the global profile is not changed).
+    val hid = vm.c.activeHostId()
+    val reg = vm.c.conn.registry
+    val host = reg.host(hid)
+    val multi = reg.hosts().size > 1
+    val profiles = vm.c.conn.connection(hid)?.orderedProfiles ?: vm.c.conn.orderedProfiles
     Box {
-        AssistChip(onClick = { open = true; vm.c.conn.scanProfiles() }, label = { Text(vm.c.profile) }, leadingIcon = { Icon(Icons.Default.Person, null, Modifier.size(18.dp)) })
+        AssistChip(onClick = { open = true; vm.c.conn.scanProfiles() }, label = { Text(vm.c.cur.profile) }, leadingIcon = { Icon(Icons.Default.Person, null, Modifier.size(18.dp)) })
         DropdownMenu(open, { open = false }) {
-            vm.c.conn.orderedProfiles.forEach { (p, desc) -> DropdownMenuItem(text = { Column { Text(p)
+            if (multi && host != null) Text(reg.displayName(host), style = MaterialTheme.typography.labelSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+            profiles.forEach { (p, desc) -> DropdownMenuItem(text = { Column { Text(p)
                     if (desc.isNotBlank()) Text(desc, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant) } },
-                onClick = { open = false; vm.c.conn.setProfileTo(p) }, modifier = Modifier.widthIn(max = 360.dp),
-                trailingIcon = { if (p == vm.c.profile) Icon(Icons.Default.Check, null) }) }
+                onClick = { open = false; vm.c.openSession(hid, p, null) }, modifier = Modifier.widthIn(max = 360.dp),
+                trailingIcon = { if (p == vm.c.cur.profile && vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() } == hid) Icon(Icons.Default.Check, null) }) }
         }
     }
 }

@@ -87,7 +87,7 @@ fun Bubble(m: UiMsg, vm: ChatViewModel, live: Boolean = false) {
     if (m.role == "task" && m.task != null) { TaskCard(m.task!!, { vm.c.msg.openTask(m.task!!) }); return }
     if (m.role == "file") {
         Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-            FileBubble(m.text, m.file, vm.c.pc.fileProgress[m.text], onCancel = { vm.c.pc.cancelDownload(m.text) }, onDownload = { u -> vm.c.pc.exportInbox(m.text, u) }) { vm.c.pc.saveInbox(m.text, m.session) } }
+            FileBubble(m.text, m.file, vm.c.pc.fileProgress[m.text], onCancel = { vm.c.pc.cancelDownload(m.text) }, onDownload = { u -> vm.c.pc.exportInbox(m.text, u, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) }) { vm.c.pc.saveInbox(m.text, m.session, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) } }
         return
     }
     val user = m.role == "user"
@@ -183,7 +183,7 @@ fun InlineFile(name: String, vm: ChatViewModel) {
     val stored = remember(key) { pc.store.sessionFiles(sid).lastOrNull { it.first == name }?.second }
     val uri = (known ?: stored)?.takeIf { it.isNotBlank() }
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-        FileBubble(name, uri, pc.fileProgress[name], onCancel = { pc.cancelDownload(name) }, onDownload = { u -> pc.exportInbox(name, u) }) { pc.saveInbox(name, vm.c.cur.id) }
+        FileBubble(name, uri, pc.fileProgress[name], onCancel = { pc.cancelDownload(name) }, onDownload = { u -> pc.exportInbox(name, u, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) }) { pc.saveInbox(name, vm.c.cur.id, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) }
     }
 }
 

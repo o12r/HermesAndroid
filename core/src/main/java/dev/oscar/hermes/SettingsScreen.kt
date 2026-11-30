@@ -136,7 +136,7 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
                 dismissButton = { TextButton(onClick = { lanWarn = false }) { Text(stringResource(R.string.cancel)) } })
             val act = LocalContext.current as? MainActivity
             Button(onClick = { act?.scanPairCode() }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.scan_pair)) }
-            ServerList(vm, servers)
+            ServerList(vm)
             vm.c.store.activeRelay?.let { Text(stringResource(R.string.using_relay, it), style = MaterialTheme.typography.labelSmall) }
             OutlinedTextField(key, { key = it }, label = { Text(stringResource(R.string.api_key)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 visualTransformation = PasswordVisualTransformation(),
