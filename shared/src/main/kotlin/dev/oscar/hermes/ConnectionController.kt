@@ -227,13 +227,14 @@ class ConnectionController(val hub: ChatController) {
         if (same != null) {
             registry.setHostKey(same.id, ok.token)     // replaces the old key and clears a revoked mark
             registry.setPcHostId(same.id, ok.hostId)
+            nameIfBlank(same.id, ok.name)
             attachAddresses(same.id, ok.addresses)
             relinked(same.id)
             notice = "host_pair_auto_merged"
             return null
         }
         if (registry.hosts().isEmpty()) {
-            relinked(registry.addHost("", ok.token, ok.addresses.map { Address(it) }, ok.hostId).id)
+            relinked(registry.addHost(ok.name, ok.token, ok.addresses.map { Address(it) }, ok.hostId).id)
             return null
         }
         val target = registry.hostOfAddress(ok.addresses.first())?.id ?: registry.activeHostId
@@ -249,11 +250,17 @@ class ConnectionController(val hub: ChatController) {
         if (replace && target != null && registry.host(target) != null) {
             registry.setHostKey(target, p.token)
             registry.setPcHostId(target, p.pcHostId)
+            nameIfBlank(target, p.name)
             attachAddresses(target, p.addresses)
             relinked(target)
         } else {
-            relinked(registry.addHost("", p.token, p.addresses.map { Address(it) }, p.pcHostId).id)
+            relinked(registry.addHost(p.name, p.token, p.addresses.map { Address(it) }, p.pcHostId).id)
         }
+    }
+
+    /** Hosts take the PC's machine name from the pairing reply unless the user already named them. */
+    private fun nameIfBlank(id: String, name: String) {
+        if (name.isNotBlank() && registry.host(id)?.name.isNullOrBlank()) registry.renameHost(id, name)
     }
 
     /** The pair dialog's Cancel. */
