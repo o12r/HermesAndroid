@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -35,6 +36,13 @@ class MessageController(val hub: ChatController) {
 
     var lastSent: Pair<String, List<Attachment>>? = null
 
+    // Transcript cache bounds (per chat): newest messages, chars per text, steps per reply.
+    private val TX_MSGS = 40
+    private val TX_CHARS = 4000
+    private val TX_STEPS = 8
+    private val TX_STEP_CHARS = 300
+    private val TX_MAX_BYTES = 200_000
+
     fun localCommands(): List<Pair<String, String>> = SLASH_COMMANDS.map { (c, id) -> c to s(id) }
     fun helpText() = s(Str.help_header) + "\n" + localCommands().joinToString("\n") { "${it.first} — ${it.second}" } + "\n\n" + s(Str.help_footer)
     fun commandList(): List<Pair<String, String>> {
@@ -42,6 +50,12 @@ class MessageController(val hub: ChatController) {
         return localCommands() + hub.proj.serverCommands + hub.proj.skills.filter { "/" + it.name !in names }.map { "/" + it.name to it.description }
     }
     fun note(text: String) { hub.messages.add(UiMsg("system", text)) }
+    /** Note into chat [c] (not necessarily the open one). */
+    private fun noteIn(c: Chat, text: String) { c.messages.add(UiMsg("system", text)) }
+    /** Per-chat reload generation: every reload bumps it, so an older-batch fetch started before a reload is dropped. */
+    private val reloadGens = java.util.IdentityHashMap<Chat, Int>()
+    private fun reloadGenOf(c: Chat): Int = synchronized(reloadGens) { reloadGens[c] ?: 0 }
+    private fun bumpReloadGen(c: Chat) = synchronized(reloadGens) { reloadGens[c] = (reloadGens[c] ?: 0) + 1 }
 
     /** Share this device's reply stats with the PC relay (best effort; an older relay just 404s). */
     fun pushReplyStats(sid: String, hostId: String = hub.activeHostId()) = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -59,25 +73,102 @@ class MessageController(val hub: ChatController) {
     /** From a notification tap: open [id] of [prof] on [hostId] (null = active host). The global profile is not changed. */
     fun openFromNotification(hostId: String?, prof: String?, id: String) {
         val h = hostId?.takeIf { hub.conn.registry.host(it) != null } ?: hub.activeHostId()
-        hub.openSession(h, prof ?: hub.profile, id)
+        hub.openSession(h, prof ?: hub.lastProfile(), id)
         hub.refreshHost(h)
     }
     /** Legacy: notification of the active host. */
     fun openFromNotification(prof: String?, id: String) = openFromNotification(null, prof, id)
 
-    fun open(s: Session) {
-        val c = hub.chatFor(hub.profile, s.id, s.title)
+    /** Opens a stored session of [prof] on [hostId] (the active host and profile by default). */
+    fun open(s: Session, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) {
+        val c = hub.chatFor(hostId, prof, s.id, s.title)
         if (s.title != null) c.title = s.title
         c.projectId = hub.proj.projects.find { s.id in it.sessionIds }?.id ?: c.projectId
         hub.cur = c; hub.addTab(c); hub.activePage = null; hub.seen()
+        hub.setLastOpened(hostId, prof, c.projectId)
         if (c.ctxMax <= 0) hub.proj.sessionCtx[s.id]?.let { (u, m) -> c.ctxUsed = u; c.ctxMax = m }  // instant figure from the list, refined below
-        scope.launch {
-            // A chat that is still streaming keeps its live transcript; otherwise load the stored one.
-            if (!c.streaming || !c.loaded) loadMessagesInto(c)
-            // Subscribe right away so Hermes's questions, approvals and replies from a turn
-            // started elsewhere (e.g. the desktop) show up live.
+        showCached(c)
+        openChat(c)
+    }
+
+    /** Opens [c]'s transcript and its live session together. The REST first page is shown as soon as it arrives; the gateway
+     *  attach (session.resume, may wait up to the connect timeout) runs in parallel and then settles c.streaming, which decides
+     *  whether a live transcript is kept or reloaded. Timings go to the "perf" log. */
+    fun openChat(c: Chat): Job = scope.launch {
+        val t0 = platform.elapsedMs()
+        perf("attach start", t0)
+        val turnStamp = c.turnStartAt   // a turn starting from here on is seen by the check after attach
+        // A chat already streaming with its transcript loaded keeps its live text (the same case reloadOnOpen keeps).
+        val early = !(c.streaming && c.loaded)
+        val page = if (early) launch { loadMessagesInto(c); if (c.loaded) perf("messages shown", t0) } else null
+        // Subscribe right away so Hermes's questions, approvals and replies from a turn started elsewhere show up live.
+        val attach = launch {
             runCatching { val g = hub.conn.gatewayFor(c.hostId, c.profile); hub.conn.ensureLive(g, c) }.onFailure { if (hub.cur === c) hub.conn.fail(it) }
-            hub.loadChatCtx(c)
+            perf("gateway ready", t0)
+        }
+        attach.join()
+        launch { hub.loadChatCtx(c) }   // needs the live id the attach has just set
+        page?.join()
+        // After attach (it settles c.streaming): a chat still really streaming keeps its live transcript, otherwise the stored one is loaded.
+        // A turn that started during the open and already finished never reached the loaded transcript: reload it.
+        val missed = c.turnStartAt != turnStamp
+        if (!early) hub.reloadOnOpen(c, "list")
+        else if (c.loaded) { if (c.streaming) hub.engine.deferReload(c) else if (missed) hub.reloadOnOpen(c, "turn-during-open") }   // still running: reload when it completes
+        else if (!c.streaming) hub.reloadOnOpen(c, "list")
+    }
+
+    private fun perf(what: String, t0: Long) = platform.log("perf", "open $what ${platform.elapsedMs() - t0} ms")
+
+    /** Before the network answers: an empty chat shows its cached transcript; the next fetch replaces it. */
+    fun showCached(c: Chat) {
+        val sid = c.id ?: return
+        if (c.loaded || c.messages.isNotEmpty()) return
+        val raw = store.transcriptCache(c.hostId, c.profile, sid) ?: return
+        val a = runCatching { JSONArray(raw) }.getOrNull() ?: return
+        val ui = (0 until a.length()).mapNotNull { i ->
+            val o = a.optJSONObject(i) ?: return@mapNotNull null
+            val steps = o.optJSONArray("s")?.let { s -> (0 until s.length()).mapNotNull { j ->
+                s.optJSONObject(j)?.let { so -> Step(kind = so.optString("k"), name = so.optString("n"), detail = so.optString("d"),
+                    output = if (so.has("o")) so.getString("o") else null, toolId = if (so.has("id")) so.getString("id") else null) }
+            } } ?: emptyList()
+            UiMsg(role = o.optString("r"), text = o.optString("t"), id = if (o.has("i")) o.getInt("i") else null, steps = steps,
+                ts = o.optLong("ts"), raw = if (o.has("raw")) o.getString("raw") else null,
+                tokIn = if (o.has("ti")) o.getLong("ti") else null, tokOut = if (o.has("to")) o.getLong("to") else null,
+                prefillTps = if (o.has("pt")) o.getDouble("pt").toFloat() else null,
+                genTps = if (o.has("gt")) o.getDouble("gt").toFloat() else null)
+        }
+        if (ui.isEmpty() || c.messages.isNotEmpty()) return
+        c.messages.addAll(ui)
+        platform.log("chatSync", "cache hostId=${c.hostId} session=$sid profile=${c.profile} msgs=${ui.size}")
+    }
+
+    /** Keeps the newest user/assistant turns of [c] (no notes, cards or files), so the next open can show them at once. */
+    private fun saveTranscript(c: Chat, sid: String) {
+        val a = JSONArray()
+        for (m in c.messages.filter { (it.role == "user" || it.role == "assistant") && !it.failed }.takeLast(TX_MSGS)) {
+            val o = JSONObject().put("r", m.role).put("t", m.text.take(TX_CHARS)).put("ts", m.ts)
+            m.id?.let { o.put("i", it) }
+            m.raw?.let { o.put("raw", it.take(TX_CHARS)) }
+            m.tokIn?.let { o.put("ti", it) }; m.tokOut?.let { o.put("to", it) }
+            m.prefillTps?.let { o.put("pt", it.toDouble()) }; m.genTps?.let { o.put("gt", it.toDouble()) }
+            if (m.steps.isNotEmpty()) o.put("s", JSONArray(m.steps.take(TX_STEPS).map { st ->
+                JSONObject().put("k", st.kind).put("n", st.name).put("d", st.detail.take(TX_STEP_CHARS)).also { so ->
+                    st.output?.let { so.put("o", it.take(TX_STEP_CHARS)) }; st.toolId?.let { so.put("id", it) } } }))
+            a.put(o)
+        }
+        val json = a.toString()
+        if (json.length <= TX_MAX_BYTES) store.setTranscriptCache(c.hostId, c.profile, sid, json)
+    }
+
+    /** Reply stats measured on other devices, applied to the replies on screen (main thread). */
+    private fun restyleStats(c: Chat, sid: String) {
+        if (c.id != sid || c.streaming) return
+        for (i in c.messages.indices) {
+            val m = c.messages[i]
+            if (m.role != "assistant") continue
+            val st = store.replyStat(sid, m.text) ?: continue
+            if (m.tokIn == st[0]?.toLong() && m.tokOut == st[1]?.toLong() && m.prefillTps == st[2] && m.genTps == st[3]) continue
+            c.messages[i] = m.copy(tokIn = st[0]?.toLong(), tokOut = st[1]?.toLong(), prefillTps = st[2], genTps = st[3])
         }
     }
 
@@ -98,38 +189,39 @@ class MessageController(val hub: ChatController) {
         }
     }
 
-    suspend fun mutate(operation: String, payload: JSONObject): JSONObject {
-        val g = hub.conn.gateway(); val sid = hub.conn.ensureLive(g)
+    /** Revision-fenced session.mutate for chat [c] (default: the open chat), via c's own host and profile gateway. */
+    suspend fun mutate(operation: String, payload: JSONObject, c: Chat = hub.cur): JSONObject {
+        val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); val sid = hub.conn.ensureLive(g, c)
         fun params() = JSONObject().put("session_id", sid).put("request_id", UUID.randomUUID().toString())
-            .put("expected_revision", hub.revision).put("expected_generation", hub.generation).put("operation", operation).put("payload", payload)
+            .put("expected_revision", c.revision).put("expected_generation", c.generation).put("operation", operation).put("payload", payload)
         return try { g.call("session.mutate", params()) } catch (e: ApiException) {
             if (e.message != "revision_conflict" && e.message != "stale_generation") throw e
             val snap = g.call("session.resume", JSONObject().put("session_id", sid).put("omit_messages", true))
-            hub.revision = snap.optInt("revision", hub.revision); hub.generation = snap.optInt("execution_generation", hub.generation)
+            c.revision = snap.optInt("revision", c.revision); c.generation = snap.optInt("execution_generation", c.generation)
             g.call("session.mutate", params())
-        }.also { r -> if (r.has("revision")) hub.revision = r.optInt("revision", hub.revision) }
+        }.also { r -> if (r.has("revision")) c.revision = r.optInt("revision", c.revision) }
     }
 
     /** Replace a sent user message: rewind to it (drops it and everything after), then send the new text. */
-    fun editMessage(m: UiMsg, newText: String) {
+    fun editMessage(m: UiMsg, newText: String, c: Chat = hub.cur) {
         val target = m.id ?: return
-        if (hub.streaming || newText.isBlank()) return
+        if (c.streaming || newText.isBlank()) return
         scope.launch {
             try {
-                mutate("rewind", JSONObject().put("target_message_id", target))
-                val idx = hub.messages.indexOfFirst { it.id == target }
-                if (idx >= 0) while (hub.messages.size > idx) hub.messages.removeAt(hub.messages.lastIndex)
-                sendMessage(newText, emptyList())
+                mutate("rewind", JSONObject().put("target_message_id", target), c)
+                val idx = c.messages.indexOfFirst { it.id == target }
+                if (idx >= 0) while (c.messages.size > idx) c.messages.removeAt(c.messages.lastIndex)
+                sendMessage(newText, emptyList(), c)
             } catch (e: Exception) { hub.conn.fail(e) }
         }
     }
 
     /** New session with the conversation up to and including [m]; opens it. */
-    fun branchFrom(m: UiMsg) {
+    fun branchFrom(m: UiMsg, c: Chat = hub.cur) {
         val through = m.id ?: return
         scope.launch {
             try {
-                val r = mutate("branch", JSONObject().put("through_message_id", through))
+                val r = mutate("branch", JSONObject().put("through_message_id", through), c)
                 val newId = r.optString("branched_session_id").ifBlank { r.optString("session_id") }
                 hub.conn.refreshSessions().join()
                 val s = hub.conn.sessions.find { it.id == newId } ?: Session(newId, r.optString("title").ifBlank { null }, null, null, 0, "local")
@@ -137,14 +229,19 @@ class MessageController(val hub: ChatController) {
             } catch (e: Exception) { hub.conn.fail(e) }
         }
     }
-    /** New chat on [hostId] (blank or unknown = the active host), current profile. */
-    fun newChat(hostId: String = "") {
-        val h = hostId.takeIf { hub.conn.registry.host(it) != null } ?: hub.activeHostId()
-        val project = hub.proj.newChatCwd?.let { cwd -> hub.proj.projects.find { it.path == cwd || it.homeCwd == cwd } } ?: (if (hub.proj.newChatNone) null else hub.proj.fabProject)
-        val c = hub.chatFor(h, hub.profile, null)   // id null = always a new chat; registers it in chats
-        c.newCwd = hub.proj.newChatCwd ?: project?.let { p -> p.path ?: p.homeCwd }
+    /** New chat on [hostId] and [prof] (blank = the last opened chat's host/profile, else the active host and its first profile).
+     *  [projectId] puts it in that project of the target host+profile. The chat is created on that host+profile, never a global one. */
+    fun newChat(hostId: String = "", prof: String = "", projectId: String? = null) {
+        val last = hub.lastOpened()
+        val h = hostId.takeIf { hub.conn.registry.host(it) != null } ?: last?.first ?: hub.activeHostId()
+        val p = prof.ifBlank { if (last != null && last.first == h) last.second else hub.profilesOf(h).firstOrNull() ?: hub.lastProfile() }
+        val project = if (projectId != null) hub.projectsOf(h, p).find { it.id == projectId }
+            else hub.proj.newChatCwd?.let { cwd -> hub.proj.projects.find { it.path == cwd || it.homeCwd == cwd } } ?: (if (hub.proj.newChatNone) null else hub.proj.fabProject)
+        val c = hub.chatFor(h, p, null)   // id null = always a new chat; registers it in chats
+        c.newCwd = hub.proj.newChatCwd ?: project?.let { pr -> pr.path ?: pr.homeCwd }
         c.projectId = project?.id
         hub.cur = c; hub.addTab(c)
+        hub.setLastOpened(h, p, c.projectId)
         hub.proj.newChatCwd = null; hub.proj.newChatNone = false; hub.attachments.clear(); hub.activePage = null
     }
 
@@ -169,15 +266,15 @@ class MessageController(val hub: ChatController) {
 
     suspend fun loadMessagesInto(c: Chat) {
         val id = c.id ?: return
+        bumpReloadGen(c)
         try {
-            syncReplyStats(id, c.hostId)
             // Newest turns only. A reload keeps every turn already loaded (and any older batch the user scrolled to):
             // the window is widened by the turns that finished since the last load.
             val known = c.messages.lastOrNull { it.role == "user" && it.id != null }?.id
-            var page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = if (c.loadedTurns > 0) c.loadedTurns else historyTurns())
+            var page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = if (c.loadedTurns > 0) c.loadedTurns + 2 else historyTurns())
             if (c.loadedTurns > 0 && known != null) {
                 val fresh = page.msgs.count { it.role == "user" && (it.id ?: 0) > known }
-                if (fresh > 0) page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = c.loadedTurns + fresh)
+                if (fresh > 2) page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = c.loadedTurns + fresh)
             }
             val m = page.msgs
             // History: a server assistant ts can be the turn start, so the card goes after the whole turn, i.e. just before the
@@ -189,16 +286,23 @@ class MessageController(val hub: ChatController) {
                 val anchor = if (nextUser > 0 && r.ts > 0) maxOf(r.ts, nextUser - 2) else r.ts
                 sendMedia(c, r.content, id, anchor)
             }
+            // A turn is live: its streamed reply is in c.messages and the clear below would wipe it. Reload when the turn completes.
+            if (c.streaming) { hub.engine.deferReload(c); return }
             val failed = c.messages.filter { it.failed }
             val cards = c.messages.filter { it.task != null }   // sub-agent / background / process cards are not in the server history
             c.messages.clear(); c.messages.addAll(m.mapNotNull { r ->
                 (Internal.clean(r.role, r.content) ?: if (r.steps.isNotEmpty() || (r.role == "assistant" && r.content.contains("MEDIA:"))) "" else null)?.let { t -> val st = if (r.role == "assistant") store.replyStat(id, t) else null
                     UiMsg(r.role, t, id = r.id, steps = r.steps, ts = r.ts, raw = if (r.role == "assistant") r.content else null, tokIn = st?.get(0)?.toLong(), tokOut = st?.get(1)?.toLong(), prefillTps = st?.get(2), genTps = st?.get(3)) } })
             val files = store.sessionFiles(id)
-            files.filter { (n, _, _) -> !Internal.mediaNamed(c.messages, n) }.forEach { (n, u, t) -> placeByTime(c, UiMsg("file", n, file = u.ifBlank { null }, session = id, ts = if (t > 0) t else legacyFileTime(u))) }
+            // Files older than the loaded window belong to older turns: placeByTime would stack them above the first message.
+            val winStart = if (page.hasOlder) c.messages.firstOrNull { it.ts > 0 }?.ts ?: 0L else 0L
+            files.filter { (n, _, _) -> !Internal.mediaNamed(c.messages, n) }.forEach { (n, u, t) -> val ft = if (t > 0) t else legacyFileTime(u); if (ft >= winStart) placeByTime(c, UiMsg("file", n, file = u.ifBlank { null }, session = id, ts = ft)) }
             c.messages.addAll(failed); cards.forEach { placeCard(c, it) }; c.loaded = true
             c.oldestLoadedOffset = page.nextOffset; c.loadedTurns = page.turns; c.hasMoreHistory = page.hasOlder
+            if (!c.streaming) saveTranscript(c, id)
+            scope.launch(Dispatchers.IO) { syncReplyStats(id, c.hostId); withContext(main) { restyleStats(c, id) } }
             if (c === hub.cur) { hub.offline = false; hub.error = null }
+        } catch (e: CancellationException) { throw e
         } catch (e: Exception) { if (c === hub.cur) hub.conn.fail(e) }
     }
 
@@ -212,8 +316,10 @@ class MessageController(val hub: ChatController) {
         val id = c.id ?: return 0
         if (!c.loaded || !c.hasMoreHistory || c.loadingOlder) return 0
         c.loadingOlder = true
+        val gen = reloadGenOf(c)
         try {
             val page = hub.apiFor(c.hostId, c.profile).messagesPage(id, turns = historyTurns(), beforeOffset = c.oldestLoadedOffset)
+            if (reloadGenOf(c) != gen) return 0   // a reload ran meanwhile: its transcript is newer, drop this batch
             val have = c.messages.mapNotNull { it.id }.toHashSet()
             val older = page.msgs.filter { m -> m.id == null || m.id !in have }
             page.msgs.forEachIndexed { i, r ->
@@ -229,19 +335,29 @@ class MessageController(val hub: ChatController) {
                         tokIn = st?.get(0)?.toLong(), tokOut = st?.get(1)?.toLong(), prefillTps = st?.get(2), genTps = st?.get(3))
                 }
             }
+            val oldStart = c.messages.firstOrNull { it.ts > 0 }?.ts ?: 0L
             c.messages.addAll(0, ui)
+            // Files go above the loaded window, i.e. ft < oldStart. No timed message loaded: nothing to anchor to, so place none (no duplicates).
+            // A batch without any timed message has no known lower bound: use the upper bound only; the duplicate check keeps repeats out.
+            val newStart = if (page.hasOlder) ui.firstOrNull { it.ts > 0 }?.ts ?: 0L else 0L
+            if (oldStart > 0L) store.sessionFiles(id).filter { (n, _, _) -> !Internal.mediaNamed(c.messages, n) }.forEach { (n, u, t) ->
+                val ft = if (t > 0) t else legacyFileTime(u)
+                if (ft >= newStart && ft < oldStart && c.messages.none { it.role == "file" && it.text == n && it.ts == ft })
+                    placeByTime(c, UiMsg("file", n, file = u.ifBlank { null }, session = id, ts = ft))
+            }
             c.oldestLoadedOffset = page.nextOffset; c.loadedTurns += page.turns; c.hasMoreHistory = page.hasOlder
             return ui.size
+        } catch (e: CancellationException) { throw e
         } catch (e: Exception) {
             if (c === hub.cur) hub.conn.fail(e)
             return 0
         } finally { c.loadingOlder = false }
     }
 
-    fun rename(s: Session, title: String, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
+    fun rename(s: Session, title: String, hostId: String, prof: String) = scope.launch {
         try { hub.apiFor(hostId, prof).rename(s.id, title); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
-    fun delete(s: Session, hostId: String = hub.activeHostId(), prof: String = hub.profile) = scope.launch {
-        try { hub.apiFor(hostId, prof).delete(s.id); hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; if (hub.currentId == s.id) newChat(hostId); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
+    fun delete(s: Session, hostId: String, prof: String) = scope.launch {
+        try { hub.apiFor(hostId, prof).delete(s.id); hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; if (hub.cur.id == s.id && hub.cur.profile == prof && hub.cur.hostId.ifEmpty { hub.activeHostId() } == hostId) newChat(hostId); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
 
     // ---------- sending ----------
     fun send(text: String) {
@@ -272,10 +388,12 @@ class MessageController(val hub: ChatController) {
             "profile" -> if (arg in hub.conn.profileNames()) hub.openSession(hub.activeHostId(), arg, null) else note(s(Str.note_profiles, hub.conn.profileNames().joinToString(", ")))
             "sessions" -> { hub.openPage("sessions") }
             "delete" -> {
-                val id = hub.currentId
+                val c = hub.cur   // captured once: the chat the command was typed in
+                val id = c.id
+                val hostId = c.hostId.ifEmpty { hub.activeHostId() }
                 if (id == null) note(s(Str.note_no_delete))
                 else if (arg != "confirm") note(s(Str.note_delete_confirm))
-                else scope.launch { try { hub.api().delete(id); newChat(); hub.openPage("sessions") } catch (e: Exception) { hub.conn.fail(e) } }
+                else scope.launch { try { hub.apiFor(hostId, c.profile).delete(id); newChat(hostId, c.profile); hub.openPage("sessions") } catch (e: Exception) { hub.conn.fail(e) } }
             }
             "new" -> { newChat(); if (arg.isNotBlank()) sendMessage(arg, emptyList()) }
             "retry" -> { val l = lastSent; if (l == null) note(s(Str.note_nothing_retry)) else {
@@ -290,40 +408,41 @@ class MessageController(val hub: ChatController) {
 
     /** /compress [focus]: summarise older context into a continuation session (Hermes moves this chat to it). */
     fun compressChat(focus: String) {
-        if (hub.currentId == null) { note(s(Str.note_nothing_to_compress)); return }
-        if (hub.streaming) { note(s(Str.move_busy)); return }
-        hub.messages.add(UiMsg("user", "/compress" + if (focus.isNotBlank()) " $focus" else ""))
-        hub.status = s(Str.compressing)
-        val prof0 = hub.profile
+        val c = hub.cur   // the chat the command was typed in: its result, reload and alert all go to this chat
+        if (c.id == null) { noteIn(c, s(Str.note_nothing_to_compress)); return }
+        if (c.streaming) { noteIn(c, s(Str.move_busy)); return }
+        c.messages.add(UiMsg("user", "/compress" + if (focus.isNotBlank()) " $focus" else ""))
+        c.status = s(Str.compressing)
         scope.launch {
             try {
-                val r = mutate("compress", if (focus.isNotBlank()) JSONObject().put("focus", focus) else JSONObject())
+                val r = mutate("compress", if (focus.isNotBlank()) JSONObject().put("focus", focus) else JSONObject(), c)
                 val target = r.str("target_session_id").ifBlank { r.str("session_id") }.ifBlank { null }
-                hub.status = null
+                c.status = null
                 // Hermes's own summary, e.g. "No changes from compression: 4 messages" / token estimate.
                 val sum = r.optJSONObject("summary")
                 val detail = listOfNotNull(sum?.str("headline")?.ifBlank { null }, sum?.str("token_line")?.ifBlank { null },
                     sum?.str("note")?.ifBlank { null }).joinToString("\n")
                 val noop = r.str("status") == "noop" || sum?.optBoolean("noop") == true
                 if (!noop) {
-                    // Reload the compacted transcript, then show the result after it (reloading clears notes).
-                    if (target != null && target != hub.currentId) { hub.currentId = target; hub.liveId = null }
-                    hub.currentId?.let { loadMessages(it); runCatching { val g = hub.conn.gateway(); hub.conn.ensureLive(g) } }
+                    // Reload the compacted transcript of this chat, then show the result after it (reloading clears notes).
+                    if (target != null && target != c.id) { c.id = target; c.liveId = null }
+                    if (c.id != null) { loadMessagesInto(c); runCatching { val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); hub.conn.ensureLive(g, c) } }
                 }
-                note(if (noop) s(Str.compress_noop) + if (detail.isNotBlank()) "\n$detail" else ""
+                noteIn(c, if (noop) s(Str.compress_noop) + if (detail.isNotBlank()) "\n$detail" else ""
                     else s(Str.compressed) + if (detail.isNotBlank()) "\n$detail" else "")
-                if (!noop) platform.alert(s(Str.n_compress_done), detail.ifBlank { s(Str.compressed) }, profile = prof0, session = hub.currentId, kind = "compress")
+                if (!noop) platform.alert(s(Str.n_compress_done), detail.ifBlank { s(Str.compressed) }, profile = c.profile, session = c.id, kind = "compress")
                 hub.conn.refreshSessions()
-            } catch (e: Exception) { hub.status = null; hub.conn.fail(e) }
+            } catch (e: CancellationException) { c.status = null; throw e
+            } catch (e: Exception) { c.status = null; hub.conn.fail(e) }
         }
     }
 
     /** /branch [title]: copy the whole conversation into a new session and open it. */
-    fun branchWhole(title: String) {
-        if (hub.currentId == null) { note(s(Str.note_nothing_to_compress)); return }
+    fun branchWhole(title: String, c: Chat = hub.cur) {
+        if (c.id == null) { noteIn(c, s(Str.note_nothing_to_compress)); return }
         scope.launch {
             try {
-                val r = mutate("branch", if (title.isNotBlank()) JSONObject().put("title", title) else JSONObject())
+                val r = mutate("branch", if (title.isNotBlank()) JSONObject().put("title", title) else JSONObject(), c)
                 val newId = r.str("branched_session_id").ifBlank { r.str("session_id") }
                 hub.conn.refreshSessions().join()
                 open(hub.conn.sessions.find { it.id == newId } ?: Session(newId, title.ifBlank { null }, null, null, 0, "local"))
@@ -332,21 +451,23 @@ class MessageController(val hub: ChatController) {
     }
 
     fun serverSlash(t: String) = scope.launch {
-        hub.messages.add(UiMsg("user", t))
+        val c = hub.cur   // captured now: the reply goes into this chat even if another is opened meanwhile
+        c.messages.add(UiMsg("user", t))
         try {
-            val g = hub.conn.gateway(); val sid = hub.conn.ensureLive(g)
+            val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); val sid = hub.conn.ensureLive(g, c)
             val r = g.call("slash.exec", JSONObject().put("session_id", sid).put("command", t))
             val type = r.optString("type")
             val msg = r.optString("message").ifBlank { null }
             when {
-                type == "skill" && msg != null -> submit(g, sid, msg, emptyList())
-                msg != null && type == "send" -> submit(g, sid, msg, emptyList())
+                type == "skill" && msg != null -> submit(g, sid, msg, emptyList(), c)
+                msg != null && type == "send" -> submit(g, sid, msg, emptyList(), c)
                 else -> listOf(r.optString("output"), r.optString("notice"), r.optString("warning"), msg.orEmpty())
-                    .filter { it.isNotBlank() && it != "null" }.joinToString("\n\n").ifBlank { "✓ $t" }.let { hub.messages.add(UiMsg("assistant", it)) }
+                    .filter { it.isNotBlank() && it != "null" }.joinToString("\n\n").ifBlank { "✓ $t" }.let { c.messages.add(UiMsg("assistant", it)) }
             }
             if (t.startsWith("/title") || t.startsWith("/new")) hub.conn.refreshSessions()
+        } catch (e: CancellationException) { throw e
         } catch (e: Exception) {
-            if (e.message == "unsupported_command") note(s(Str.err_desktop_only, t)) else hub.conn.fail(e)
+            if (e.message == "unsupported_command") noteIn(c, s(Str.err_desktop_only, t)) else hub.conn.fail(e)
         }
     }
 
@@ -370,7 +491,7 @@ class MessageController(val hub: ChatController) {
     /** Put a task card where it started: before the first message sent after its start (not always at the bottom, e.g. after a restart). */
     /** Insert [m] before the first user/assistant message that is newer than it (files without a known time go last). */
     /** Files saved before arrival times were recorded: use the saved file's own modified/added time (MAX = unknown, goes last). */
-    fun legacyFileTime(uri: String): Long = platform.fileTime(uri)
+    suspend fun legacyFileTime(uri: String): Long = platform.fileTimeAsync(uri)
 
     fun placeByTime(c: Chat, m: UiMsg) = hub.engine.placeByTime(c, m)
     fun placeCard(c: Chat, card: UiMsg) = hub.engine.placeCard(c, card)

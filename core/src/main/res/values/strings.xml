@@ -139,7 +139,9 @@
     <string name="pick_any">Select all that apply</string>
     <string name="home">Home</string>
     <string name="new_project">New project</string>
-    <string name="new_chat_in">New chat · %1$s</string>
+    <string name="new_chat_target">New chat · %1$s · %2$s · %3$s</string>
+    <string name="new_chat_pick_title">New chat in…</string>
+    <string name="new_chat_none">No profiles to start a chat on yet. Connect a host, then try again.</string>
     <string name="new_chat_here">New chat in this project</string>
     <string name="set_default">Use for new chats</string>
     <string name="unset_default">Stop using for new chats</string>
@@ -200,6 +202,7 @@
     <string name="steps_tools">%1$d tool calls</string>
     <string name="steps_running">running…</string>
     <string name="steps_output">Output</string>
+    <string name="steps_collapse">Collapse</string>
     <string name="paired">Paired with your PC</string>
     <string name="host_pair_auto_merged">This PC is already paired; the new address was added to it.</string>
     <string name="n_update_ready">Update downloaded</string>
@@ -487,7 +490,7 @@
     <string name="advdeleg_apply_all_title">Apply to all profiles?</string>
     <string name="advdeleg_apply_all_text">Every profile on this PC gets this same routing, replacing its own. Applies to new sessions.</string>
     <string name="advdeleg_apply">Apply to all</string>
-    <string name="models_this_profile">Settings for profile “%1$s”. Saved on the PC; shown here once the PC confirms.</string>
+    <string name="models_this_host">Settings for host %1$s. Saved on the PC; shown here once the PC confirms.</string>
     <string name="models_apply_all">Apply to all profiles</string>
     <string name="models_apply_all_confirm">Overwrite the model settings of every profile with the ones shown here?</string>
     <string name="file_no_path_help">Could not get a file path for this item. In the Files app, open Downloads or Documents, pick the file there, then attach it again. Photo and cloud apps often give no path.</string>
@@ -658,4 +661,12 @@
     <string name="host_target_new">New host</string>
     <string name="host_pair_add">Add as new host</string>
     <string name="host_pair_replace">Replace key of %1$s</string>
+    <string name="send_blocked_running">A reply is still running. Wait for it, or stop it first.</string>
+    <string name="stop_failed">Could not stop: %1$s</string>
+    <string name="delete_failed_n">Could not delete %1$d item(s). First error: %2$s</string>
+    <string name="set_active_failed">Could not set the active project: %1$s</string>
+    <string name="skill_busy">Another skill change is still running. Try again in a moment.</string>
+    <string name="rst_health_timeout">The PC relay did not answer within 60 s after the restart.</string>
+    <string name="no_key_set">Set the API key in Settings</string>
+    <string name="about_version">Hermes Android %1$s (%2$d)</string>
 </resources>

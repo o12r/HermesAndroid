@@ -31,17 +31,22 @@ fun sessionMarkdown(title: String, msgs: List<Msg>): String {
 fun safeExportName(title: String): String =
     title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trimEnd('.').take(80).ifBlank { "session" }
 
+/** Active host's session [s] (profile [prof]); see the host-scoped overload. */
+fun exportSessionMarkdown(vm: ChatViewModel, ctx: Context, scope: CoroutineScope, prof: String, s: Session) {
+    exportSessionMarkdown(vm, ctx, scope, prof, s, vm.c.activeHostId())
+}
+
 /**
- * Fetches the whole history of [s] (profile [prof]) off the main thread, writes it to cache/exports/<title>.md
+ * Fetches the whole history of [s] (host [hostId], profile [prof]) off the main thread, writes it to cache/exports/<title>.md
  * and opens the share sheet. The open chat is not touched.
  */
-fun exportSessionMarkdown(vm: ChatViewModel, ctx: Context, scope: CoroutineScope, prof: String, s: Session) {
+fun exportSessionMarkdown(vm: ChatViewModel, ctx: Context, scope: CoroutineScope, prof: String, s: Session, hostId: String) {
     val title = s.title ?: s.preview ?: s.id
     Toast.makeText(ctx, ctx.getString(R.string.export_working), Toast.LENGTH_SHORT).show()
     scope.launch {
         val file = try {
             withContext(Dispatchers.IO) {
-                val msgs = vm.c.apiFor(prof).messages(s.id)
+                val msgs = vm.c.apiFor(hostId, prof).messages(s.id)
                 val dir = File(ctx.cacheDir, "exports").apply { mkdirs() }
                 File(dir, safeExportName(title) + ".md").apply { writeText(sessionMarkdown(title, msgs)) }
             }

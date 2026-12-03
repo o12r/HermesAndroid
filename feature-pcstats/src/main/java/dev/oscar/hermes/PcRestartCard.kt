@@ -33,12 +33,13 @@ private const val POWER_DELAY_S = 15
 /**
  * Restart buttons (gateway / relay / tray) and whole-PC restart / shut down. Each asks first, then shows busy and the result.
  * A PC reboot or shutdown can be cancelled for [POWER_DELAY_S] s after it was sent. Shutdown asks a second time.
+ * [hostId] is the host this card belongs to (the PC page's host): every command goes there, and a failure shows the relay's reason.
  */
 @Composable
-fun PcRestartCard(vm: ChatViewModel) {
+fun PcRestartCard(vm: ChatViewModel, hostId: String) {
     var pending by remember { mutableStateOf<PcRestart.Target?>(null) }
     var busy by remember { mutableStateOf<PcRestart.Target?>(null) }
-    var result by remember { mutableStateOf<Boolean?>(null) }
+    var result by remember { mutableStateOf<PcRestart.Outcome?>(null) }
     var powerAsk by remember { mutableStateOf<PcRestart.PowerTarget?>(null) }
     var powerSure by remember { mutableStateOf(false) }      // shutdown: first dialog confirmed, second one shown
     var powerBusy by remember { mutableStateOf(false) }
@@ -46,6 +47,7 @@ fun PcRestartCard(vm: ChatViewModel) {
     var powerLeft by remember { mutableStateOf(0) }
     var powerHost by remember { mutableStateOf("") }          // host the command went to (cancel goes there too)
     var powerNote by remember { mutableStateOf<Int?>(null) }
+    var powerErr by remember { mutableStateOf<String?>(null) }   // the relay's reason for the last failed power command or cancel
     val scope = rememberCoroutineScope()
     LaunchedEffect(powerKind) {
         if (powerKind != null) {
@@ -89,20 +91,22 @@ fun PcRestartCard(vm: ChatViewModel) {
                         style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                     OutlinedButton(onClick = {
                         scope.launch {
-                            val ok = vm.c.pcs.abortPowerPc(powerHost)
-                            if (ok) { powerKind = null; powerNote = R.string.rst_power_cancelled }
-                            else powerNote = R.string.rst_power_fail
+                            val r = vm.c.pcs.abortPowerPc(powerHost)
+                            if (r.ok) { powerKind = null; powerNote = R.string.rst_power_cancelled; powerErr = null }
+                            else { powerNote = R.string.rst_power_fail; powerErr = r.error }
                         }
                     }) { Text(stringResource(R.string.rst_power_cancel)) }
                 }
             }
             powerNote?.let { note ->
-                Text(stringResource(note), style = MaterialTheme.typography.labelSmall,
+                Text(if (note == R.string.rst_power_fail) powerErr ?: stringResource(note) else stringResource(note),
+                    style = MaterialTheme.typography.labelSmall,
                     color = if (note == R.string.rst_power_cancelled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             }
-            result?.let { ok ->
-                Text(stringResource(if (ok) R.string.rst_ok else R.string.rst_fail), style = MaterialTheme.typography.labelSmall,
-                    color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+            result?.let { r ->
+                Text(if (r.ok) stringResource(R.string.rst_ok) else r.error ?: stringResource(R.string.rst_fail),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (r.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -112,7 +116,7 @@ fun PcRestartCard(vm: ChatViewModel) {
             confirmButton = {
                 TextButton(onClick = {
                     pending = null; busy = t; result = null
-                    scope.launch { result = vm.c.pcs.restartPc(t); busy = null }
+                    scope.launch { result = vm.c.pcs.restartPc(t, hostId); busy = null }
                 }) { Text(stringResource(R.string.rst_confirm_yes)) }
             },
             dismissButton = { TextButton(onClick = { pending = null }) { Text(stringResource(R.string.rst_cancel)) } })
@@ -131,12 +135,12 @@ fun PcRestartCard(vm: ChatViewModel) {
                 text = { Text(stringResource(if (reboot) R.string.rst_power_restart_text else R.string.rst_power_shutdown2_text)) },
                 confirmButton = {
                     TextButton(onClick = {
-                        val hid = vm.c.activeHostId()
-                        powerAsk = null; powerSure = false; powerBusy = true; powerNote = null
+                        powerAsk = null; powerSure = false; powerBusy = true; powerNote = null; powerErr = null
                         scope.launch {
-                            val ok = vm.c.pcs.powerPc(p, hid)
+                            val r = vm.c.pcs.powerPc(p, hostId)
                             powerBusy = false
-                            if (ok) { powerHost = hid; powerKind = p } else powerNote = R.string.rst_power_fail
+                            if (r.ok) { powerHost = hostId; powerKind = p }
+                            else { powerNote = R.string.rst_power_fail; powerErr = r.error }
                         }
                     }) { Text(stringResource(if (reboot) R.string.rst_confirm_yes else R.string.rst_power_shutdown_yes)) }
                 },

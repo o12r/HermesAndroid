@@ -17,7 +17,7 @@ interface UiFeature : ChatFeature {
     /** Content injected into a named spot of another screen, e.g. "pc.top". */
     @Composable fun Slot(vm: ChatViewModel, name: String) {}
     val hasFolderPicker: Boolean get() = false
-    @Composable fun FolderPicker(vm: ChatViewModel, start: String?, onPick: (String) -> Unit, onClose: () -> Unit) {}
+    @Composable fun FolderPicker(vm: ChatViewModel, start: String?, onPick: (String) -> Unit, onClose: () -> Unit, hostId: String = "") {}
 }
 
 /** UI half of the feature modules the user left switched on (Settings → modules). */
@@ -25,7 +25,7 @@ val ChatViewModel.uiFeatures: List<UiFeature> get() = c.enabledFeatures.filterIs
 
 /** PC folder picker if a feature provides one; otherwise closes at once so callers fall back to typing the path. */
 @Composable
-fun FolderPicker(vm: ChatViewModel, start: String?, onPick: (String) -> Unit, onClose: () -> Unit) {
+fun FolderPicker(vm: ChatViewModel, start: String?, onPick: (String) -> Unit, onClose: () -> Unit, hostId: String = "") {
     val f = vm.uiFeatures.firstOrNull { it.hasFolderPicker }
-    if (f != null) f.FolderPicker(vm, start, onPick, onClose) else LaunchedEffect(Unit) { onClose() }
+    if (f != null) f.FolderPicker(vm, start, onPick, onClose, hostId) else LaunchedEffect(Unit) { onClose() }
 }

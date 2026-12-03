@@ -13,6 +13,6 @@ class PcFilesFeature : UiFeature {
     @Composable override fun Page(vm: ChatViewModel, kind: String) =
         PcFileBrowser(vm, pick = false, start = null, onPick = {}, onClose = { vm.c.leavePage() }, asPage = true)
     override val hasFolderPicker get() = true
-    @Composable override fun FolderPicker(vm: ChatViewModel, start: String?, onPick: (String) -> Unit, onClose: () -> Unit) =
-        PcFileBrowser(vm, pick = true, start = start, onPick = onPick, onClose = onClose)
+    @Composable override fun FolderPicker(vm: ChatViewModel, start: String?, onPick: (String) -> Unit, onClose: () -> Unit, hostId: String) =
+        PcFileBrowser(vm, pick = true, start = start, onPick = onPick, onClose = onClose, hostId = hostId)
 }

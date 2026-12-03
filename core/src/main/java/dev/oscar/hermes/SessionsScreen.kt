@@ -82,7 +82,8 @@ private fun sessGroupsOf(vm: ChatViewModel, hid: String, pg: ProfileGroup, activ
     val byId = pg.sessions.associateBy { it.session.id }
     val seen = mutableSetOf<String>()
     val list = pg.projects.filter { showArchived || !it.archived }.map { p -> p to p.sessionIds.mapNotNull { byId[it] }.also { l -> seen += l.map { it.session.id } } }
-    val rest = pg.sessions.filter { it.session.id !in seen && pg.projects.none { p -> it.session.id in p.sessionIds } }
+    // Not in a listed project: no project, or a hidden (archived) one. Such sessions fall to Home so none vanish.
+    val rest = pg.sessions.filter { it.session.id !in seen }
     val home = list.find { it.first.isHome }
     // Projects not loaded yet: one open, header-less list instead of a collapsed "Home".
     val homeP = home?.first ?: Project(if (pg.projects.isEmpty()) "__all" else "__home", "Home", null, true, false, false, emptyList())
@@ -96,6 +97,9 @@ private fun sessGroupsOf(vm: ChatViewModel, hid: String, pg: ProfileGroup, activ
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionsScreen(vm: ChatViewModel) {
+    // Showing the page (tab switch) or resuming the app reloads every host's sessions; an in-flight reload of a host is reused.
+    LaunchedEffect(Unit) { vm.c.refreshAll() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.c.refreshAll() }
     val exportScope = rememberCoroutineScope(); val exportCtx = LocalContext.current
     var renaming by remember { mutableStateOf<Session?>(null) }
     var deleting by remember { mutableStateOf<Session?>(null) }
@@ -112,11 +116,30 @@ fun SessionsScreen(vm: ChatViewModel) {
     var sel by remember { mutableStateOf(setOf<String>()) }
     var deletingMany by remember { mutableStateOf(false) }
     var movingMany by remember { mutableStateOf(false) }
-    val picked = vm.c.conn.sessions.filter { it.id in sel }
-    fun toggleSel(id: String) { sel = if (id in sel) sel - id else sel + id; if (sel.isEmpty()) selMode = false }
+    fun selKey(hid: String, prof: String, id: String) = "$hid|$prof|$id"
+    // Picked = selected rows of the dlgHost/dlgProf pair only; a host switch drops the selection.
+    // Derived once per composition (ChatController memoises the tree). The pins are read here so the order follows pin changes.
+    val hostGroupsNow = vm.c.hostGroups
+    val pinsNow = vm.c.sessPins.toList()
+    // Sort/group result per host+profile: rebuilt only when that profile's tree, its default project, the archive toggle or the pins change.
+    val groupMemo = remember { HashMap<String, Pair<List<Any?>, List<Pair<Project, List<SessionItem>>>>>() }
+    val picked: List<Session> = hostGroupsNow.firstOrNull { it.host.id == dlgHost }?.profiles?.firstOrNull { it.profile == dlgProf }
+        ?.sessions?.map { it.session }?.filter { selKey(dlgHost, dlgProf, it.id) in sel } ?: emptyList()
+    val activeHid = vm.c.activeHostId()
+    LaunchedEffect(activeHid) { sel = emptySet(); selMode = false }
+    // The FAB goes to the last opened chat's host+profile+project. Unknown, or several targets: the picker sheet asks.
+    val fabTarget = vm.c.lastOpened()
+    var pickingNewChat by remember { mutableStateOf(false) }
+    var reorderHid by remember { mutableStateOf("") }
+    fun toggleSel(hid: String, prof: String, id: String) {
+        val key = selKey(hid, prof, id)
+        if (hid != dlgHost || prof != dlgProf) { dlgHost = hid; dlgProf = prof; sel = emptySet() }
+        sel = if (key in sel) sel - key else sel + key; if (sel.isEmpty()) selMode = false
+    }
     androidx.activity.compose.BackHandler(selMode || reordering) { selMode = false; sel = emptySet(); reordering = false }
     // Collapsed state per project; the active project (or Home) starts open.
     val open = remember { mutableStateMapOf<String, Boolean>() }
+    if (pickingNewChat) NewChatPicker(vm) { pickingNewChat = false }
     Scaffold(
         topBar = { Column { HermesTopBar(vm,
             title = { Text(if (selMode) stringResource(R.string.n_selected, picked.size) else stringResource(R.string.app_name), maxLines = 1, softWrap = false, style = MaterialTheme.typography.titleMedium) },
@@ -132,19 +155,22 @@ fun SessionsScreen(vm: ChatViewModel) {
         })
             if (vm.c.loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else Spacer(Modifier.height(4.dp))
             ChatTabs(vm, onList = true) } },
-        floatingActionButton = { if (!selMode && !reordering) ExtendedFloatingActionButton(onClick = { vm.c.msg.newChat() }, icon = { Icon(Icons.Default.Add, null) },
-            text = { Text(vm.c.proj.fabProject?.let { stringResource(R.string.new_chat_in, if (it.isHome) stringResource(R.string.home) else it.name) } ?: stringResource(R.string.new_chat)) }) },
+        floatingActionButton = { if (!selMode && !reordering) ExtendedFloatingActionButton(onClick = {
+                if (fabTarget == null || vm.c.needsNewChatPicker) pickingNewChat = true
+                else vm.c.newChatAt(fabTarget.first, fabTarget.second, fabTarget.third)
+            }, icon = { Icon(Icons.Default.Add, null) },
+            text = { Text(newChatLabel(vm, fabTarget)) }) },
         contentWindowInsets = WindowInsets(0)
     ) { pad ->
         val cs = MaterialTheme.colorScheme
         // Compact rows (plain Row instead of ListItem: fewer slots/measure passes per row, fixed heights).
-        if (reordering) ReorderProfiles(vm, Modifier.padding(pad).fillMaxSize()) else
+        if (reordering) ReorderProfiles(vm, reorderHid, Modifier.padding(pad).fillMaxSize()) else
         PullToRefreshBox(isRefreshing = vm.c.loading, onRefresh = { vm.c.refreshAll(); vm.c.conn.refreshSessions() },
             modifier = Modifier.padding(pad).fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize()) {
           // Host (parent) -> profile -> project -> session. Contract (chunk C): hostGroups, expandedHosts,
           // expandedProfiles keyed "hostId|profile", toggleHost, toggleProfile, openSession, busyIds, isSessPinned, setSessPinned.
-          vm.c.hostGroups.forEach { hg ->
+          hostGroupsNow.forEach { hg ->
             val hid = hg.host.id
             val hOpen = hid in vm.c.expandedHosts
             val dim = if (hg.offline) 0.55f else 1f
@@ -155,17 +181,19 @@ fun SessionsScreen(vm: ChatViewModel) {
             if (hOpen) hg.profiles.forEach { pg ->
               val prof = pg.profile
               val pKey = hid + "|" + prof
-              val isCur = prof == vm.c.profile && activeHost
               val profOpen = pKey in vm.c.expandedProfiles
               val projsOf = pg.projects
-              val activeOf = if (isCur) vm.c.proj.activeProject else null
-              val groups = sessGroupsOf(vm, hid, pg, activeOf, showArchived)
+              // This host+profile's own default project (stored per pair); no profile is special.
+              val activeOf = vm.c.proj.loadSnap(prof, hid)?.third
+              val gKey = listOf<Any?>(pg, activeOf, showArchived, pinsNow)
+              val groups = groupMemo[pKey]?.takeIf { it.first == gKey }?.second
+                  ?: sessGroupsOf(vm, hid, pg, activeOf, showArchived).also { groupMemo[pKey] = gKey to it }
               val busy = vm.c.busyIds(hid, prof)
               val live: Set<String> = vm.c.conn.connection(hid)?.liveKeys?.get(prof) ?: emptySet()
               item(key = "prof:$pKey", contentType = "prof") {
                 var menu by remember { mutableStateOf(false) }
-                Row(Modifier.fillMaxWidth().height(if (isCur) 42.dp else 34.dp).alpha(dim)
-                    .background(if (isCur) cs.primaryContainer.copy(alpha = 0.45f) else cs.surface)
+                Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 34.dp).height(androidx.compose.foundation.layout.IntrinsicSize.Min).alpha(dim)
+                    .background(cs.surface)
                     .combinedClickable(onLongClick = { menu = true }) { vm.c.toggleProfile(hid, prof) }
                     .padding(end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -181,11 +209,11 @@ fun SessionsScreen(vm: ChatViewModel) {
                     Box { IconButton(onClick = { menu = true }, Modifier.size(32.dp)) { Icon(Icons.Default.MoreVert, null, Modifier.size(18.dp)) }
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem(text = { Text(stringResource(R.string.new_project)) }, leadingIcon = { Icon(Icons.Default.CreateNewFolder, null) },
-                                onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; creating = true })
+                                onClick = { menu = false; dlgHost = hid; dlgProf = prof; creating = true })
                             DropdownMenuItem(text = { Text(stringResource(R.string.new_chat_here)) }, leadingIcon = { Icon(Icons.Default.Add, null) },
-                                onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.newChatIn(null, hid) })
+                                onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.newChatIn(null, hid, prof) })
                             DropdownMenuItem(text = { Text(stringResource(R.string.reorder_profiles)) }, leadingIcon = { Icon(Icons.Default.DragHandle, null) },
-                                onClick = { menu = false; selMode = false; sel = emptySet(); reordering = true })
+                                onClick = { menu = false; selMode = false; sel = emptySet(); reorderHid = hid; reordering = true })
                         } }
                 }
                 HorizontalDivider()
@@ -196,10 +224,10 @@ fun SessionsScreen(vm: ChatViewModel) {
                 if (p.id != "__all" && !p.isHome) item(key = "h:" + okey, contentType = "proj") {
                     var menu by remember { mutableStateOf(false) }
                     val active = p.id == activeOf
-                    val fabPicked = isCur && vm.c.proj.fabProject?.id == p.id
-                    Row(Modifier.fillMaxWidth().height(32.dp).alpha(dim)
+                    val fabPicked = fabTarget == Triple(hid, prof, p.id)
+                    Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp).height(androidx.compose.foundation.layout.IntrinsicSize.Min).alpha(dim)
                         .background(if (active || fabPicked) cs.primaryContainer else cs.surfaceContainerLow)
-                        .combinedClickable(onLongClick = { menu = true }) { open[okey] = !isOpen; vm.c.proj.lastProject = p }.padding(start = 20.dp, end = 4.dp),
+                        .combinedClickable(onLongClick = { menu = true }) { open[okey] = !isOpen }.padding(start = 20.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.width(3.dp).fillMaxHeight().background(cs.secondary))
                         Icon(if (isOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, Modifier.padding(start = 4.dp, end = 6.dp).size(16.dp))
@@ -213,15 +241,15 @@ fun SessionsScreen(vm: ChatViewModel) {
                             DropdownMenu(menu, { menu = false }) {
                                 p.path?.let { DropdownMenuItem(text = { Text(it, style = MaterialTheme.typography.labelSmall) }, enabled = false, onClick = {}) }
                                 DropdownMenuItem(text = { Text(stringResource(R.string.new_chat_here)) }, leadingIcon = { Icon(Icons.Default.Add, null) },
-                                    onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.newChatIn(p, hid) })
+                                    onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.newChatIn(p, hid, prof) })
                                 if (!p.isHome && !p.isAuto) DropdownMenuItem(text = { Text(stringResource(if (active) R.string.unset_default else R.string.set_default)) },
-                                    leadingIcon = { Icon(Icons.Default.Star, null) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.setActiveProject(if (active) null else p, hid, prof) })
+                                    leadingIcon = { Icon(Icons.Default.Star, null) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; vm.c.proj.setActiveProject(if (active) null else p, hid, prof) })
                                 if (!p.isHome && !p.isAuto) DropdownMenuItem(text = { Text(stringResource(if (p.archived) R.string.unarchive else R.string.archive)) },
-                                    leadingIcon = { Icon(Icons.Default.Archive, null) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.archiveProject(p, restore = p.archived, hostId = hid, prof = prof) })
+                                    leadingIcon = { Icon(Icons.Default.Archive, null) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; vm.c.proj.archiveProject(p, restore = p.archived, hostId = hid, prof = prof) })
                                 if (!p.isHome && !p.isAuto) DropdownMenuItem(text = { Text(stringResource(R.string.pf_change_folder)) },
-                                    leadingIcon = { Icon(Icons.Default.FolderOpen, null) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; changingFolder = p })
+                                    leadingIcon = { Icon(Icons.Default.FolderOpen, null) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; changingFolder = p })
                                 if (!p.isHome && !p.isAuto) DropdownMenuItem(text = { Text(stringResource(R.string.delete_project)) },
-                                    leadingIcon = { Icon(Icons.Default.Delete, null) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; deletingProject = p })
+                                    leadingIcon = { Icon(Icons.Default.Delete, null) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; deletingProject = p })
                             } }
                     }
                 }
@@ -229,21 +257,21 @@ fun SessionsScreen(vm: ChatViewModel) {
                     var menu by remember { mutableStateOf(false) }
                     val time = remember(s.lastActive, vm.c.clock) { s.lastActive?.let { Formats.fmtTime((it * 1000).toLong()) } ?: "" }
                     val ctxRow = vm.c.proj.sessionCtx[s.id]
-                    val isSel = isCur && s.id in sel
+                    val isSel = selKey(hid, prof, s.id) in sel
                     val pinnedS = vm.c.isSessPinned(hid, prof, s.id)
                     val isActiveSess = s.id in live
                     Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).alpha(dim)
                         .then(if (isSel) Modifier.background(cs.primaryContainer) else Modifier)
-                        .combinedClickable(onLongClick = { if (selMode) { if (isCur) toggleSel(s.id) } else menu = true },
-                            onDoubleClick = { if (!selMode) { vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; renaming = s } }) {
-                            if (selMode) { if (isCur) toggleSel(s.id) }
-                            else { if (p.id != "__all") vm.c.proj.lastProject = p; vm.c.openSession(hid, prof, s.id, s.title) } }
+                        .combinedClickable(onLongClick = { if (selMode) toggleSel(hid, prof, s.id) else menu = true },
+                            onDoubleClick = { if (!selMode) { dlgHost = hid; dlgProf = prof; renaming = s } }) {
+                            if (selMode) toggleSel(hid, prof, s.id)
+                            else vm.c.openSession(hid, prof, s.id, s.title) }
                         .padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         // context used/max sits in the indent column (left of the title), under profile > project
                         Box(Modifier.width(if (p.isHome) 56.dp else 72.dp).padding(end = 6.dp), contentAlignment = Alignment.CenterEnd) {
                             if (ctxRow != null) Text(fmtTok(ctxRow.first) + "/" + fmtTok(ctxRow.second),
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), maxLines = 1, softWrap = false,
-                                color = if (ctxRow.first * 100 / ctxRow.second >= 80) cs.error else cs.onSurfaceVariant)
+                                color = if (ctxRow.second > 0 && ctxRow.first * 100 / ctxRow.second >= 80) cs.error else cs.onSurfaceVariant)
                         }
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                             if (pinnedS) Icon(Icons.Default.PushPin, null, Modifier.size(14.dp), tint = cs.primary); Text((if (s.id in busy) "⏳ " else "") + (s.title ?: s.preview ?: s.id), Modifier.weight(1f),
@@ -257,17 +285,17 @@ fun SessionsScreen(vm: ChatViewModel) {
                                 DropdownMenuItem(text = { Text(stringResource(if (pinnedS) R.string.unpin_session else R.string.pin_session)) }, leadingIcon = { Icon(Icons.Default.PushPin, null) },
                                     onClick = { menu = false; vm.c.setSessPinned(hid, prof, s.id, !pinnedS) })
                                 DropdownMenuItem(text = { Text(stringResource(R.string.export_md)) }, leadingIcon = { Icon(Icons.Default.Share, null) },
-                                    onClick = { menu = false; exportSessionMarkdown(vm, exportCtx, exportScope, prof, s) })
+                                    onClick = { menu = false; exportSessionMarkdown(vm, exportCtx, exportScope, prof, s, hid) })
                                 DropdownMenuItem(text = { Text(stringResource(R.string.select_multiple)) }, leadingIcon = { Icon(Icons.Default.Checklist, null) },
-                                    onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; sel = setOf(s.id); selMode = true })
-                                DropdownMenuItem(text = { Text(stringResource(R.string.move_to_project)) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; moving = s })
-                                DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; renaming = s })
-                                DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; deleting = s })
+                                    onClick = { menu = false; dlgHost = hid; dlgProf = prof; sel = setOf(selKey(hid, prof, s.id)); selMode = true })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.move_to_project)) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; moving = s })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; renaming = s })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, onClick = { menu = false; dlgHost = hid; dlgProf = prof; deleting = s })
                             } }
                     }
                 }
               }
-              if (profOpen) item(key = "archived-toggle:$pKey") {
+              if (profOpen) item(key = "archived-toggle:$pKey", contentType = "toggle") {
                 if (projsOf.any { it.archived }) TextButton(onClick = { showArchived = !showArchived }, Modifier.padding(4.dp)) {
                     Text(stringResource(if (showArchived) R.string.hide_archived else R.string.show_archived)) }
               }
@@ -280,10 +308,10 @@ fun SessionsScreen(vm: ChatViewModel) {
     if (deletingMany) AlertDialog(onDismissRequest = { deletingMany = false }, title = { Text(stringResource(R.string.delete_n_sessions_q, picked.size)) },
         confirmButton = { TextButton(onClick = { vm.c.proj.deleteMany(picked, dlgHost, dlgProf); deletingMany = false; selMode = false; sel = emptySet() }) { Text(stringResource(R.string.delete)) } },
         dismissButton = { TextButton(onClick = { deletingMany = false }) { Text(stringResource(R.string.cancel)) } })
-    if (movingMany || moving != null) LaunchedEffect(Unit) { vm.c.pc.loadPcHome() }
+    if (movingMany || moving != null || creating) LaunchedEffect(dlgHost) { vm.c.pc.loadPcHome(dlgHost) }
     if (movingMany) AlertDialog(onDismissRequest = { movingMany = false }, title = { Text(stringResource(R.string.move_to_project)) },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            vm.c.proj.moveTargets().forEach { p ->
+            vm.c.proj.moveTargets(dlgHost, dlgProf).forEach { p ->
                 val can = p.path != null || p.homeCwd != null
                 ListItem(headlineContent = { Text(if (p.isHome) stringResource(R.string.home) else p.name) },
                     supportingContent = { Text(p.path ?: p.homeCwd ?: stringResource(R.string.move_no_folder), maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -292,10 +320,10 @@ fun SessionsScreen(vm: ChatViewModel) {
         } },
         confirmButton = {}, dismissButton = { TextButton(onClick = { movingMany = false }) { Text(stringResource(R.string.cancel)) } })
     moving?.let { s ->
-        val current = vm.c.proj.projects.find { s.id in it.sessionIds }?.let { c -> vm.c.proj.moveTargets().find { it.id == c.id || (it.isHome && c.isHome) } ?: c }
+        val current = vm.c.proj.moveTargets(dlgHost, dlgProf).find { s.id in it.sessionIds }
         AlertDialog(onDismissRequest = { moving = null }, title = { Text(stringResource(R.string.move_to_project)) },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-                vm.c.proj.moveTargets().forEach { p ->
+                vm.c.proj.moveTargets(dlgHost, dlgProf).forEach { p ->
                     val can = p.path != null || p.homeCwd != null
                     ListItem(headlineContent = { Text(if (p.isHome) stringResource(R.string.home) else p.name) },
                         supportingContent = { Text(p.path ?: p.homeCwd ?: stringResource(R.string.move_no_folder), maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -309,7 +337,7 @@ fun SessionsScreen(vm: ChatViewModel) {
         var name by remember { mutableStateOf("") }
         var folder by remember { mutableStateOf("") }
         var browseNew by remember { mutableStateOf(true) }   // the folder picker opens straight away when a project is created
-        if (browseNew) FolderPicker(vm, start = folder.ifBlank { vm.c.pc.pcHome }, onPick = { folder = it; if (name.isBlank()) name = it.trimEnd('\\').substringAfterLast('\\'); browseNew = false }, onClose = { browseNew = false })
+        if (browseNew) FolderPicker(vm, start = folder.ifBlank { vm.c.pc.pcHomeOf(dlgHost) }, onPick = { folder = it; if (name.isBlank()) name = it.trimEnd('\\').substringAfterLast('\\'); browseNew = false }, onClose = { browseNew = false }, hostId = dlgHost)
         if (!browseNew) AlertDialog(onDismissRequest = { creating = false }, title = { Text(stringResource(R.string.new_project)) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.project_name)) }, singleLine = true)
@@ -317,17 +345,17 @@ fun SessionsScreen(vm: ChatViewModel) {
                     trailingIcon = { IconButton(onClick = { browseNew = true }) { Icon(Icons.Default.FolderOpen, stringResource(R.string.pf_browse)) } },
                     supportingText = { Text(stringResource(R.string.project_folder_help)) })
             } },
-            confirmButton = { TextButton(onClick = { vm.c.proj.createProject(name, folder); creating = false }, enabled = name.isNotBlank() && folder.isNotBlank()) {
+            confirmButton = { TextButton(onClick = { vm.c.proj.createProject(name, folder, hostId = dlgHost, prof = dlgProf); creating = false }, enabled = name.isNotBlank() && folder.isNotBlank()) {
                 Text(stringResource(R.string.save)) } },
             dismissButton = { TextButton(onClick = { creating = false }) { Text(stringResource(R.string.cancel)) } })
     }
-    vm.c.proj.missingFolder?.let { (name, path) ->
+    vm.c.proj.missingFolder?.let { m -> val name = m.name; val path = m.path
         AlertDialog(onDismissRequest = { vm.c.proj.missingFolder = null }, title = { Text(stringResource(R.string.folder_missing_title)) },
             text = { Text(stringResource(R.string.folder_missing_text, path)) },
-            confirmButton = { Button(onClick = { vm.c.proj.missingFolder = null; vm.c.proj.createProject(name, path, mkdir = true) }) { Text(stringResource(R.string.create_folder)) } },
+            confirmButton = { Button(onClick = { vm.c.proj.missingFolder = null; vm.c.proj.createProject(name, path, mkdir = true, hostId = m.hostId, prof = m.prof) }) { Text(stringResource(R.string.create_folder)) } },
             dismissButton = { TextButton(onClick = { vm.c.proj.missingFolder = null }) { Text(stringResource(R.string.cancel)) } })
     }
-    changingFolder?.let { p -> FolderPicker(vm, start = p.path, onPick = { vm.c.proj.changeProjectFolder(p, it, dlgHost, dlgProf); changingFolder = null }, onClose = { changingFolder = null }) }
+    changingFolder?.let { p -> FolderPicker(vm, start = p.path, onPick = { vm.c.proj.changeProjectFolder(p, it, dlgHost, dlgProf); changingFolder = null }, onClose = { changingFolder = null }, hostId = dlgHost) }
     deletingProject?.let { p ->
         var withFolder by remember(p.id) { mutableStateOf(false) }
         var withSessions by remember(p.id) { mutableStateOf(false) }

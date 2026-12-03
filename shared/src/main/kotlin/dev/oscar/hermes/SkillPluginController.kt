@@ -13,7 +13,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** One file of a skill opened in the viewer: [text] when read, [error] when it could not be read. */
 data class SkillFileView(val path: String, val text: String = "", val error: String = "")
@@ -84,8 +86,13 @@ class SkillPluginController(val hub: ChatController) {
         return if (qs.isEmpty()) base else "$base?$qs"
     }
 
+    /** Bumped on every host change: a load started for the previous host sees a different value and drops its result. */
+    private var gen = 0
+
     /** Drops the lists and details of the previous host (call when the active host changes). */
     fun resetForHost() {
+        gen++
+        hubSkillsBusy = false; pluginsBusy = false; catalogBusy = false
         hubSkills = null; hubSkillsError = null; catalogPlugins = null; catalogError = null
         plugins = null; pluginsError = null; skillDetail = null; skillDetailError = null; skillFile = null
         pluginDetail = null; pluginDetailError = null
@@ -101,14 +108,26 @@ class SkillPluginController(val hub: ChatController) {
     /** POST /admin/<path> of [hostId] with a JSON body; [timeoutS] covers a slow install on the PC. */
     private suspend fun post(path: String, body: JSONObject, timeoutS: Long, hostId: String): JSONObject = withContext(Dispatchers.IO) {
         val key = hub.relayKeyOf(hostId) ?: throw ApiException(hub.s(Str.err_set_key))
-        val client = hub.relayFor(hostId).http.newBuilder().readTimeout(timeoutS + 30, TimeUnit.SECONDS).build()
+        val client = writeClient(hostId, timeoutS)
         val req = Request.Builder().url(url(path, emptyMap(), hostId)).header("Authorization", "Bearer $key")
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         client.newCall(req).execute().use { r -> parse(r.code, r.body?.string().orEmpty()) }
     }
 
+    /** One client per timeout value (rebuilt only when the host's base client changes). */
+    private val writeClients = ConcurrentHashMap<Long, Pair<okhttp3.OkHttpClient, okhttp3.OkHttpClient>>()
+
+    private fun writeClient(hostId: String, timeoutS: Long): okhttp3.OkHttpClient {
+        val base = hub.relayFor(hostId).http
+        writeClients[timeoutS]?.takeIf { it.first === base }?.let { return it.second }
+        return base.newBuilder().readTimeout(timeoutS + 30, TimeUnit.SECONDS).build()
+            .also { writeClients[timeoutS] = base to it }
+    }
+
     private fun parse(code: Int, text: String): JSONObject {
-        if (code in 200..299) return runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+        if (code in 200..299) return try { JSONObject(text) } catch (e: org.json.JSONException) {
+            throw ApiException("invalid response from the PC (not JSON)")
+        }
         val msg = runCatching { JSONObject(text).optString("error") }.getOrDefault("")
         throw ApiException(msg.ifBlank { if (code == 503) "dashboard still starting on the PC" else "HTTP $code" })
     }
@@ -120,32 +139,37 @@ class SkillPluginController(val hub: ChatController) {
 
     /** Searches the skill hubs the PC's Hermes of [hostId] is configured with ([source]: "all" or one registry). */
     suspend fun searchSkills(hostId: String, q: String, profile: String, source: String = "all") {
+        val g = gen
         hubSkillsBusy = true; hubSkillsError = null
         try {
             val r = get("skills/search", mapOf("q" to q, "source" to source, "limit" to "20", "profile" to profile), hostId)
-            hubSkills = objects(r.optJSONArray("results"))
+            if (g == gen) hubSkills = objects(r.optJSONArray("results"))
         } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { hubSkills = null; hubSkillsError = e.message ?: e.javaClass.simpleName
-        } finally { hubSkillsBusy = false }
+        } catch (e: Exception) { if (g == gen) { hubSkills = null; hubSkillsError = e.message ?: e.javaClass.simpleName }
+        } finally { if (g == gen) hubSkillsBusy = false }
     }
 
     /** Loads SKILL.md + file list of an installed skill of [profile] on [hostId]. */
     suspend fun loadSkillDetail(hostId: String, name: String, profile: String) {
+        val g = gen
         skillDetail = null; skillDetailError = null; skillFile = null
         try {
-            skillDetail = get("skills/detail", mapOf("name" to name, "profile" to profile), hostId)
+            val r = get("skills/detail", mapOf("name" to name, "profile" to profile), hostId)
+            if (g == gen) skillDetail = r
         } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { skillDetailError = e.message ?: e.javaClass.simpleName }
+        } catch (e: Exception) { if (g == gen) skillDetailError = e.message ?: e.javaClass.simpleName }
     }
 
     /** Opens one file of an installed skill in the viewer. */
     suspend fun loadSkillFile(hostId: String, name: String, path: String, profile: String) {
+        val g = gen
         skillFile = SkillFileView(path)
-        skillFile = try {
+        val view = try {
             SkillFileView(path, text = get("skills/file", mapOf("name" to name, "path" to path, "profile" to profile), hostId)
                 .optString("content"))
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { SkillFileView(path, error = e.message ?: e.javaClass.simpleName) }
+        if (g == gen) skillFile = view
     }
 
     fun closeSkillFile() { skillFile = null }
@@ -168,12 +192,14 @@ class SkillPluginController(val hub: ChatController) {
 
     /** Loads the installed plugins of [profile] on [hostId]. */
     suspend fun loadPlugins(hostId: String, profile: String) {
+        val g = gen
         pluginsBusy = true; pluginsError = null
         try {
-            plugins = objects(get("plugins/list", mapOf("profile" to profile), hostId).optJSONArray("plugins"))
+            val list = objects(get("plugins/list", mapOf("profile" to profile), hostId).optJSONArray("plugins"))
+            if (g == gen) plugins = list
         } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { plugins = null; pluginsError = e.message ?: e.javaClass.simpleName
-        } finally { pluginsBusy = false }
+        } catch (e: Exception) { if (g == gen) { plugins = null; pluginsError = e.message ?: e.javaClass.simpleName }
+        } finally { if (g == gen) pluginsBusy = false }
     }
 
     /** Installed plugins of [profile] on [hostId], returned without touching the screen state (the ALL view loads every profile this way). */
@@ -182,21 +208,24 @@ class SkillPluginController(val hub: ChatController) {
 
     /** Searches the curated plugin catalog; [q] must not be blank (the relay rejects an empty query). */
     suspend fun searchCatalog(hostId: String, q: String, profile: String) {
+        val g = gen
         catalogBusy = true; catalogError = null
         try {
             val r = get("plugins/search", mapOf("q" to q, "profile" to profile), hostId)
-            catalogPlugins = objects(r.optJSONArray("results"))
+            if (g == gen) catalogPlugins = objects(r.optJSONArray("results"))
         } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { catalogPlugins = null; catalogError = e.message ?: e.javaClass.simpleName
-        } finally { catalogBusy = false }
+        } catch (e: Exception) { if (g == gen) { catalogPlugins = null; catalogError = e.message ?: e.javaClass.simpleName }
+        } finally { if (g == gen) catalogBusy = false }
     }
 
     suspend fun loadPluginDetail(hostId: String, name: String, profile: String) {
+        val g = gen
         pluginDetail = null; pluginDetailError = null
         try {
-            pluginDetail = get("plugins/detail", mapOf("name" to name, "profile" to profile), hostId)
+            val r = get("plugins/detail", mapOf("name" to name, "profile" to profile), hostId)
+            if (g == gen) pluginDetail = r
         } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { pluginDetailError = e.message ?: e.javaClass.simpleName }
+        } catch (e: Exception) { if (g == gen) pluginDetailError = e.message ?: e.javaClass.simpleName }
     }
 
     /** Installs a plugin from a Git URL or owner/repo on [hostId]. The relay installs with --no-deps (the PC is not asked to pip). */
@@ -217,25 +246,37 @@ class SkillPluginController(val hub: ChatController) {
      * POST one write. The relay answers per profile ({results: {profile: {ok, error, output}}}); the call
      * counts as an error when any profile failed, and [onDone] runs when at least one profile succeeded.
      */
+    /** Atomic guard against a double tap: only one write is in flight at a time. */
+    private val writeInFlight = AtomicBoolean(false)
+
     private fun write(hostId: String, path: String, body: JSONObject, onDone: () -> Unit) {
-        if (busy) return
+        if (!writeInFlight.compareAndSet(false, true)) { error = hub.s(Str.skill_busy); return }
+        val g = gen     // a host change while this runs makes its result stale: it is then dropped
+        busy = true; error = null; lastOk = 0; lastTotal = 0
         scope.launch {
-            busy = true; error = null; lastOk = 0; lastTotal = 0
             try {
-                val res = post(path, body, WRITE_TIMEOUT_S, hostId).optJSONObject("results") ?: JSONObject()
+                val n = if (body.opt("profiles") is String) hub.profilesOf(hostId).size else 1   // "all" = every profile, one relay call each
+                val timeoutS = minOf(900L, WRITE_TIMEOUT_S * maxOf(1, n) + 30)
+                val res = post(path, body, timeoutS, hostId).optJSONObject("results") ?: JSONObject()
                 val keys = res.keys().asSequence().toList()
                 val failed = keys.filter { !res.optJSONObject(it).orEmpty().optBoolean("ok") }
-                lastTotal = keys.size
-                lastOk = keys.size - failed.size
-                error = failed.joinToString("; ") { p ->
+                val total = keys.size
+                val ok = total - failed.size
+                val err = failed.joinToString("; ") { p ->
                     val o = res.optJSONObject(p).orEmpty()
                     val why = o.optString("error").ifBlank { o.optString("output").trim() }.ifBlank { "failed" }
                     if (keys.size > 1) "$p: $why" else why
                 }.ifBlank { null }
-                if (lastOk > 0) onDone()
+                if (g == gen) {
+                    lastTotal = total; lastOk = ok; error = err
+                    if (ok > 0) onDone()
+                }
             } catch (e: CancellationException) { throw e
-            } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName
-            } finally { busy = false }
+            } catch (e: Exception) { if (g == gen) error = e.message ?: e.javaClass.simpleName
+            } finally {
+                busy = false                 // before the flag is released, so the next write sees busy=false
+                writeInFlight.set(false)
+            }
         }
     }
 

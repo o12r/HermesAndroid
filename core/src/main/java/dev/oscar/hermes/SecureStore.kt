@@ -54,6 +54,8 @@ class SecureStore(ctx: Context) : Store {
         putWithMirror(hostId, "profileCache.$hostId", "profileCache",
             v.joinToString("\n") { it.first + "\t" + it.second.replace('\n', ' ') })
     /** Last session list + project tree per profile (JSON), so the session page opens instantly. Shims over the active host. */
+    override fun lastOpenedRaw(): String? = prefs.getString("last_opened", null)
+    override fun setLastOpenedRaw(v: String) { prefs.edit().putString("last_opened", v).apply() }
     override fun snap(profile: String): String? = snap(activeId(), profile)
     override fun setSnap(profile: String, json: String) = setSnap(activeId(), profile, json)
     override fun ctxCache(profile: String): String? = ctxCache(activeId(), profile)
@@ -64,11 +66,30 @@ class SecureStore(ctx: Context) : Store {
     override fun ctxCache(hostId: String, profile: String): String? = prefs.getString("ctx_${hostId}_$profile", null)
     override fun setCtxCache(hostId: String, profile: String, json: String) =
         putWithMirror(hostId, "ctx_${hostId}_$profile", "ctx_$profile", json)
+    /** Transcript window per chat, so an open chat shows before the network answers. Keeps the newest TX_MAX chats. */
+    override fun transcriptCache(hostId: String, profile: String, sid: String): String? = prefs.getString(txKey(hostId, profile, sid), null)
+    override fun setTranscriptCache(hostId: String, profile: String, sid: String, json: String) {
+        val key = txKey(hostId, profile, sid)
+        val all = listOf(key) + txIndex().filter { it != key }
+        val e = prefs.edit().putString(key, json).putString(TX_INDEX, all.take(TX_MAX).joinToString("\n"))
+        all.drop(TX_MAX).forEach { e.remove(it) }
+        e.apply()
+    }
+    private fun txKey(hostId: String, profile: String, sid: String) = "tx_${hostId}_${profile}_$sid"
+    private fun txIndex(): List<String> = prefs.getString(TX_INDEX, "").orEmpty().lines().filter { it.isNotBlank() }
+    private val TX_INDEX = "txIndex"
+    private val TX_MAX = 50
     /** MEDIA:<path> lines already handed to the relay (key = session|path), so reloading history does not resend them. */
-    override fun mediaDone(key: String): Boolean = prefs.getStringSet("media_done", emptySet())!!.contains(key)
-    override fun markMedia(key: String) { val s = prefs.getStringSet("media_done", emptySet())!!.toMutableList(); s.add(key)
-        prefs.edit().putStringSet("media_done", s.takeLast(500).toSet()).apply() }
-    override fun unmarkMedia(key: String) { prefs.edit().putStringSet("media_done", prefs.getStringSet("media_done", emptySet())!! - key).apply() }
+    override fun mediaDone(key: String): Boolean = mediaList().contains(key)
+    override fun markMedia(key: String) {
+        val l = mediaList().filter { it != key } + key
+        prefs.edit().putString("media_done_list", l.takeLast(500).joinToString("\n")).apply()
+    }
+    override fun unmarkMedia(key: String) { prefs.edit().putString("media_done_list", mediaList().filter { it != key }.joinToString("\n")).apply() }
+    /** Insertion order, oldest first (so the 500 cap drops the oldest). Reads the old unordered set once, until the first write. */
+    private fun mediaList(): List<String> =
+        prefs.getString("media_done_list", null)?.lines()?.filter { it.isNotEmpty() }
+            ?: prefs.getStringSet("media_done", emptySet())!!.toList()
     /** Per-reply token/speed stats, kept per session (key = hash of the reply text) so history keeps showing them. */
     override fun replyStat(sid: String, text: String): List<Float?>? = runCatching {
         val a = org.json.JSONObject(prefs.getString("mstat_$sid", "{}")!!).optJSONArray(text.hashCode().toString()) ?: return null
@@ -99,7 +120,7 @@ class SecureStore(ctx: Context) : Store {
         putWithMirror(hostId, "profileOrder.$hostId", "profileOrder", v.joinToString("\n"))
     override var lang: String
         get() = prefs.getString("lang", "system")!!
-        set(v) = prefs.edit().putString("lang", v).commit().let { }
+        set(v) = prefs.edit().putString("lang", v).apply()
     override var lastUpdateCheck: Long
         get() = prefs.getLong("lastUpdateCheck", 0)
         set(v) = prefs.edit().putLong("lastUpdateCheck", v).apply()
@@ -171,6 +192,17 @@ class SecureStore(ctx: Context) : Store {
     /** "provider|model" or "" = server default; stored per profile. */
     override fun modelFor(profile: String): String = prefs.getString("model.$profile", "")!!
     override fun setModelFor(profile: String, v: String) = prefs.edit().putString("model.$profile", v).apply()
+    /** Host-wide model, key "model.<host>": one value for every profile of the host; the profile argument is ignored.
+     *  A saved host key (even "" = server default) wins. Migration when absent: see [migratedValue]. */
+    override fun modelFor(hostId: String, profile: String): String =
+        prefs.getString("model.$hostId", null) ?: migratedValue("model", hostId, profile)?.also { setModelFor(hostId, profile, it) } ?: ""
+    override fun setModelFor(hostId: String, profile: String, v: String) = prefs.edit().putString("model.$hostId", v).apply()
+    /** Migration source for a host-wide value: the first non-blank per-profile value of [hostId] (sorted by key), else the legacy profile-only value. */
+    private fun migratedValue(kind: String, hostId: String, profile: String): String? {
+        for (k in prefs.all.keys.filter { it.startsWith("$kind.$hostId.") }.sorted())
+            prefs.getString(k, null)?.takeIf { it.isNotBlank() }?.let { return it }
+        return prefs.getString("$kind.$profile", null)?.takeIf { it.isNotBlank() }
+    }
     /** Files saved from the Inbox into a session: (name, content Uri). Kept so they show again when the chat reloads. */
     override fun sessionFiles(id: String): List<Triple<String, String, Long>> = runCatching {
         val a = org.json.JSONArray(prefs.getString("files.$id", "[]")!!)
@@ -228,6 +260,12 @@ class SecureStore(ctx: Context) : Store {
     override fun defaultEffort(): String = prefs.getString("effortDefault", "")!!.takeIf { it in EFFORTS } ?: ""
     override fun setDefaultEffort(v: String) = prefs.edit().putString("effortDefault", v).apply()
     override fun setEffortFor(profile: String, v: String) = prefs.edit().putString("effort.$profile", v).apply()
+    /** Host-wide effort, key "effort.<host>": one value for every profile; the profile argument is ignored. A blank host key = the global default. */
+    override fun effortFor(hostId: String, profile: String): String {
+        if (prefs.contains("effort.$hostId")) return prefs.getString("effort.$hostId", "")!!.takeIf { it.isNotBlank() } ?: defaultEffort()
+        return migratedValue("effort", hostId, profile)?.also { setEffortFor(hostId, profile, it) } ?: defaultEffort()
+    }
+    override fun setEffortFor(hostId: String, profile: String, v: String) = prefs.edit().putString("effort.$hostId", v).apply()
 
     /** Shim over the active host's API key (creates the first host when there is none). */
     override var apiKey: String?
@@ -268,8 +306,9 @@ class SecureStore(ctx: Context) : Store {
         if (hostId.isEmpty()) return
         val e = prefs.edit()
         for (k in prefs.all.keys) {
-            if (k.startsWith("snap_${hostId}_") || k.startsWith("ctx_${hostId}_") ||
-                k == "profileOrder.$hostId" || k == "profileCache.$hostId" || k == inboxSeenKey(hostId)) e.remove(k)
+            if (k.startsWith("snap_${hostId}_") || k.startsWith("ctx_${hostId}_") || k.startsWith("tx_${hostId}_") ||
+                k == "profileOrder.$hostId" || k == "profileCache.$hostId" || k == inboxSeenKey(hostId) ||
+                k == "model.$hostId" || k == "effort.$hostId" || k.startsWith("model.${hostId}.") || k.startsWith("effort.${hostId}.")) e.remove(k)
         }
         e.apply()
         setActiveAddress(hostId, null)

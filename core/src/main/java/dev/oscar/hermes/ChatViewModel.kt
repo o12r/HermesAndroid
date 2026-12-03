@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,10 +30,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         Thread { MediaCache.sweep(app) }.start()   // drop received media older than 7 days
     }
 
-    /** Inline reply from a notification: the text goes into chat [sid] of [profile] (queued when that chat is mid-turn). */
-    fun sendNotificationReply(profile: String, sid: String, text: String) = sendNotificationReply("", profile, sid, text)
-
-    /** Reply from a notification of [hostId] (blank = the active host). */
+    /** Reply from a notification of [hostId] (blank = the active host). Queued when that chat is mid-turn. */
     fun sendNotificationReply(hostId: String, profile: String, sid: String, text: String) {
         val chat = c.chatFor(hostId.ifBlank { c.activeHostId() }, profile, sid)
         if (chat.streaming) chat.queue.add(text) else c.msg.sendMessage(text, emptyList(), chat)
@@ -54,26 +52,42 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         appIcon = v
     }
 
-    fun addAttachments(uris: List<Uri>) = c.pc.addAttachments(uris.map { u -> { UriAttachment(getApplication(), u) } })
+    /** Host a chat-scoped action acts on: the given host, or the chat on screen's host when blank. */
+    private fun hostOr(hostId: String): String = hostId.ifBlank { c.cur.hostId.ifBlank { c.activeHostId() } }
+
+    /** Send from the composer of [chat]: the chat on screen takes the normal path (slash commands, steer, attachments); other chats send into themselves. */
+    fun sendFrom(chat: Chat, text: String) = if (chat === c.cur) c.msg.send(text) else c.msg.sendMessage(text, emptyList(), chat)
+
+    /** Queue [text] in [chat] (sent when its running turn ends). */
+    fun queueFrom(chat: Chat, text: String) { val t = text.trim(); if (t.isNotEmpty()) chat.queue.add(t) }
+
+    fun addAttachments(uris: List<Uri>) = c.pc.addAttachments(hostOr(""), uris.map { u -> { UriAttachment(getApplication(), u) } })
 
     /** Attach button: each picked file is resolved to its phone path (off the main thread) and handed to [onPath] as a FILE: line; no path = a note, no copy. */
     fun stageFiles(uris: List<Uri>, onPath: (String) -> Unit) = viewModelScope.launch {
         for (u in uris) {
-            val p = withContext(Dispatchers.IO) { FileStaging.pathFor(getApplication(), u) }
-            if (p == null) c.error = c.s(if (FileStaging.hasAllFiles()) Str.file_no_path_help else Str.file_need_all_files) else onPath(p)
+            try {
+                val p = withContext(Dispatchers.IO) { FileStaging.pathFor(getApplication(), u) }
+                if (p == null) c.error = c.s(if (FileStaging.hasAllFiles()) Str.file_no_path_help else Str.file_need_all_files) else onPath(p)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                c.error = e.message ?: e.toString()
+            }
         }
     }
 
     /** A long paste, saved as cache/paste/paste.txt (paste-2.txt, … if taken) and attached like a picked file. */
-    fun attachPaste(text: String) = c.pc.addAttachments(listOf({ PasteAttachment(getApplication(), text) }))
+    fun attachPaste(text: String) = c.pc.addAttachments(hostOr(""), listOf({ PasteAttachment(getApplication(), text) }))
 
-    suspend fun fsDownload(pcPath: String, name: String): Uri = Uri.parse(c.pc.fsDownload(pcPath, name))
-    suspend fun fetchInboxNow(name: String, session: String?, anchor: Long = 0L): Uri = Uri.parse(c.pc.fetchInboxNow(name, session, anchor))
-    suspend fun fsUpload(uri: Uri, folder: String, overwrite: Boolean) {
+    /** [hostId] = the host of the card / message the file belongs to (blank = the chat on screen's host). */
+    suspend fun fsDownload(pcPath: String, name: String, hostId: String = ""): Uri = Uri.parse(c.pc.fsDownload(pcPath, name, hostId = hostOr(hostId)))
+    suspend fun fetchInboxNow(name: String, session: String?, anchor: Long = 0L, hostId: String = ""): Uri = Uri.parse(c.pc.fetchInboxNow(name, session, anchor, hostId = hostOr(hostId)))
+    suspend fun fsUpload(uri: Uri, folder: String, overwrite: Boolean, hostId: String = "") {
         val cr = getApplication<Application>().contentResolver
         var name = "file"
         withContext(Dispatchers.IO) { cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) name = it.getString(0) ?: name } }
-        c.pc.fsUpload(name, { cr.openInputStream(uri)!! }, folder, overwrite)
+        c.pc.fsUpload(name, { cr.openInputStream(uri) ?: throw java.io.IOException("cannot open ${uri}") }, folder, overwrite, hostId = hostOr(hostId))
     }
 
     override fun onCleared() { ReplyNotify.deliver = null; c.close() }

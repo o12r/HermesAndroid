@@ -48,7 +48,7 @@ import androidx.compose.ui.unit.dp
 data class AssetEntry(val name: String, val uri: String, val ts: Long, val session: Session)
 
 /**
- * Every file saved into the sessions of the current profile, newest first. Filter chips pick one session;
+ * Every file saved into the active host's sessions, newest first. Filter chips pick one session;
  * tap opens a file, long-press offers Open / Share.
  */
 @OptIn(ExperimentalMaterial3Api::class)

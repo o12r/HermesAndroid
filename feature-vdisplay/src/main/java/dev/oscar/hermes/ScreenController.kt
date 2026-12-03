@@ -97,7 +97,7 @@ class ScreenController(val hub: ChatController) {
                 val titles = runCatching { ApiClient(hub.relayBaseOf(hostId), prof, key).sessions().associate { it.id to it.title } }
                     .getOrDefault(emptyMap())
                 val projs = runCatching {
-                    val t = hub.conn.gatewayFor(prof).call("projects.tree", JSONObject().put("preview_limit", 0).put("session_limit", 1000))
+                    val t = hub.conn.gatewayFor(hostId, prof).call("projects.tree", JSONObject().put("preview_limit", 0).put("session_limit", 1000))
                     val n = t.optJSONArray("projects") ?: JSONArray()
                     (0 until n.length()).mapNotNull { n.optJSONObject(it) }.flatMap { p ->
                         val label = if (p.optBoolean("isNoProject")) s(Str.home) else p.optString("label")

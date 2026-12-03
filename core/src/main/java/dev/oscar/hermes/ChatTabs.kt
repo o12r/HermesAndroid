@@ -76,7 +76,6 @@ import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import java.util.Date
 
-/** Open chats as tabs: ⏳ = Hermes working, ✎ = unsent draft, × closes (the PC session is kept). */
 /** Compact top bar shared by every page: [nav] title ... [extra actions] refresh | pinned entries | settings (refresh and settings always in place). */
 @Composable
 fun HermesTopBar(vm: ChatViewModel, title: @Composable () -> Unit, nav: (@Composable () -> Unit)? = null,
@@ -96,6 +95,7 @@ fun HermesTopBar(vm: ChatViewModel, title: @Composable () -> Unit, nav: (@Compos
     }
 }
 
+/** Open chats as tabs: ⏳ = Hermes working, ✎ = unsent draft, × closes (the PC session is kept). */
 @Composable
 fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
     // Tabs replace the back button in a chat, so they show even for a single chat; ＋ goes to the session list.
@@ -105,13 +105,20 @@ fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
     val idx = vm.c.tabs.indexOfFirst { it === (vm.c.activePage ?: vm.c.cur) }
     LaunchedEffect(idx) { if (idx >= 0 && state.layoutInfo.visibleItemsInfo.none { it.index == idx }) state.animateScrollToItem(idx) }
     val newChat = stringResource(R.string.new_chat)
-    var dragKey by remember { mutableStateOf<Int?>(null) }
+    val reg = vm.c.conn.registry
+    val multiHost = reg.hosts().size > 1
+    // Stable key per tab: a random id assigned once per Chat object, so the key survives the chat getting a session id later.
+    val tabKeys = remember { java.util.IdentityHashMap<Chat, String>() }
+    fun tabKey(c: Chat): String = tabKeys.getOrPut(c) { java.util.UUID.randomUUID().toString() }
+    var dragKey by remember { mutableStateOf<String?>(null) }
     var dragOff by remember { mutableStateOf(0f) }
     androidx.compose.foundation.lazy.LazyRow(state = state, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
-        items(vm.c.tabs.toList(), key = { System.identityHashCode(it) }) { c ->
+        items(vm.c.tabs.toList(), key = { tabKey(it) }) { c ->
             val sel = if (c.page != null) c === vm.c.activePage else !pageScreen && c === vm.c.cur
             val label = buildString {
+                // Several hosts open: the host name leads, so the same profile on two hosts reads differently.
+                if (multiHost && c.page == null) reg.host(c.hostId.ifEmpty { vm.c.activeHostId() })?.let { h -> append(reg.displayName(h).take(12)).append(" · ") }
                 if (c.readOnly && c.page == null) append("🔒 ")
                 if (c.streaming) append("⏳ ")
                 c.id?.let { cid -> vm.c.enabledFeatures.firstNotNullOfOrNull { f -> f.tabBadge(cid) }?.let { append(it) } }
@@ -120,7 +127,7 @@ fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
                 if (!sel && c.draft.isNotBlank()) append(" ✎")
             }
             if (sel) LaunchedEffect(c.unread) { c.unread = false }
-            val dragging = dragKey == System.identityHashCode(c)
+            val dragging = dragKey == tabKey(c)
             Box(Modifier.zIndex(if (dragging) 1f else 0f).graphicsLayer { translationX = if (dragging) dragOff else 0f }) {
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalMinimumInteractiveComponentSize provides androidx.compose.ui.unit.Dp.Unspecified) {
             InputChip(selected = sel, onClick = { if (!sel) vm.c.switchTo(c) },
@@ -131,14 +138,14 @@ fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
                 modifier = Modifier
                     .pointerInput(c) {
                         detectDragGesturesAfterLongPress(
-                            onDragStart = { dragKey = System.identityHashCode(c); dragOff = 0f },
+                            onDragStart = { dragKey = tabKey(c); dragOff = 0f },
                             onDragEnd = { dragKey = null; dragOff = 0f },
                             onDragCancel = { dragKey = null; dragOff = 0f },
                             onDrag = { ch, d ->
                                 ch.consume(); dragOff += d.x
                                 val i = vm.c.tabs.indexOfFirst { it === c }
                                 val items = state.layoutInfo.visibleItemsInfo
-                                val me = items.firstOrNull { it.key == System.identityHashCode(c) }
+                                val me = items.firstOrNull { it.key == tabKey(c) }
                                 if (i >= 0 && me != null) {
                                     val center = me.offset + me.size / 2f + dragOff
                                     val other = items.firstOrNull { it.index != i && it.index < vm.c.tabs.size && center >= it.offset && center <= it.offset + it.size }

@@ -3,6 +3,7 @@ package dev.oscar.hermes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,7 +26,11 @@ interface EngineHost {
     fun alert(title: String, text: String, force: Boolean = false, profile: String? = null, session: String? = null, kind: String = "other")
     suspend fun refreshIds(c: Chat)
     fun refreshSessions()
+    /** A turn event for [sid] under ([hostId], [prof]): reload that host's sessions (debounced) when its lists lack the session. */
+    fun noteTurnSession(hostId: String, prof: String, sid: String)
     fun drainQueue(c: Chat)
+    /** Reload [c]'s stored transcript (a turn started on another client appears this way). */
+    fun reloadTranscript(c: Chat) {}
     fun sendMedia(c: Chat, rawText: String)
     fun adoptServerModel(c: Chat, info: JSONObject)
     suspend fun gateway(profile: String): GatewayWs
@@ -79,13 +84,12 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
 
 
     /** Route an event to the chat whose live session it belongs to (any profile, on host.screen or not). */
-    /** Legacy: event on the active host. */
-    fun onEvent(prof: String, type: String, sid: String, p: JSONObject) = onEvent(host.activeHostId, prof, type, sid, p)
-
     /** Route an event to the chat of (hostId, profile) whose live session it belongs to. The same profile and session id on another host never matches. */
     fun onEvent(hostId: String, prof: String, type: String, sid: String, p: JSONObject) {
+        if (sid.isNotEmpty() && type in setOf("message.start", "message.complete", "session.created")) host.noteTurnSession(hostId, prof, sid)
         val c = if (sid.isEmpty()) (if (host.cur.hostId == hostId && host.cur.profile == prof) host.cur else return)
             else host.chats.find { it.hostId == hostId && it.profile == prof && (it.liveId == sid || it.id == sid) } ?: return
+        lastEventAt[c] = System.currentTimeMillis()
         val away = !platform.visible || c !== host.cur          // not looking at this chat
         val name = c.title ?: host.s(Str.chat)
         if (type == "tool.complete" || type == "message.complete") kickProcPoll(c)   // a command may have started a background process
@@ -96,9 +100,12 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 if (p.has("revision")) c.revision = p.optInt("revision", c.revision)
                 if (type == "session.info") host.adoptServerModel(c, p)
             }
-            "message.start" -> { c.streaming = true; c.status = null
-                c.turnStartAt = platform.elapsedMs(); c.firstTokenAt = 0L
+            "message.start" -> { val wasStreaming = c.streaming; val remoteTurn = !c.ownTurnLive(); c.streaming = true; c.status = null
+                c.turnStartAt = platform.elapsedMs(); c.firstTokenAt = 0L; armWatchdog(c)
                 platform.clearAlerts(c.id, "reply")       // a new turn (from the phone or the PC): the last reply was seen
+                // A turn this client did not submit (another phone, the PC): pull the stored transcript so its user message shows.
+                platform.log("chatSync", "message.start hostId=${c.hostId} session=${c.id} profile=${c.profile} streaming=$wasStreaming own=${!remoteTurn} -> ${if (remoteTurn && c.id != null) "defer" else "keep"}")
+                if (remoteTurn && c.id != null) deferReload(c)   // reload when this turn completes (a mid-turn reload wipes the live reply)
                 if (c.messages.lastOrNull()?.role != "assistant") c.messages.add(UiMsg("assistant", "")) }
             "message.delta" -> { c.status = null; val t = p.str("text")
                 if (c.firstTokenAt == 0L && t.isNotEmpty()) c.firstTokenAt = platform.elapsedMs()
@@ -149,7 +156,8 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                     if (platform.visible) host.alert(title, text, force = c !== host.cur, profile = c.profile, session = c.id, kind = "reply")
                     else platform.notifyReply(c.profile, c.id.orEmpty(), title, text)
                 }
-                c.streaming = false; c.status = null; c.dropped = false; dropEmpty(c)
+                c.streaming = false; c.localTurnAt = 0L; c.status = null; c.dropped = false; dropEmpty(c)
+                if (takeDeferredReload(c)) host.reloadTranscript(c)
                 if (c !== host.cur || host.screen != Screen.Chat) c.unread = true
                 scope.launch { host.refreshIds(c) }
                 if (p.optString("outcome") !in setOf("", "completed") && c === host.cur) host.error = "Turn ended: ${p.optString("outcome")}"
@@ -175,14 +183,15 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
             "subagent.progress", "subagent.complete", "background.complete" -> taskEvent(c, type, p)
             "session.title" -> p.optString("title").ifBlank { null }?.let { c.title = it }
             "error" -> { val msg = p.optString("message").ifBlank { "Hermes error" }
-                c.streaming = false; c.status = null; dropEmpty(c); c.messages.add(UiMsg("system", "⚠ $msg"))
+                c.streaming = false; c.localTurnAt = 0L; c.status = null; dropEmpty(c); c.messages.add(UiMsg("system", "⚠ $msg"))
+                if (takeDeferredReload(c)) host.reloadTranscript(c)
                 if (c === host.cur) host.error = msg
                 if (away) host.alert(host.s(Str.n_error) + " · " + name, msg, force = c !== host.cur, profile = c.profile, session = c.id) }
         }
     }
 
     /** Read-only transcripts, keyed by parent chat + task key. */
-    private val taskChats = HashMap<String, Chat>()
+    private val taskChats = java.util.concurrent.ConcurrentHashMap<String, Chat>()
 
     private fun roAppend(ro: Chat, f: (UiMsg) -> UiMsg) {
         val i = ro.messages.lastIndex
@@ -194,7 +203,8 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val bg = type == "background.complete"
         val key = if (bg) "bg:" + p.str("task_id") else "sa:" + p.str("subagent_id").ifBlank { p.str("child_session_id") }.ifBlank { p.optInt("task_index", 0).toString() }
         val now = System.currentTimeMillis()
-        val ro = taskChats.getOrPut(System.identityHashCode(c).toString() + key) {
+        val tk = System.identityHashCode(c).toString() + key
+        val ro = taskChats.getOrPut(tk) {
             Chat(c.profile, null, null, c.hostId).also { it.readOnly = true; it.loaded = true
                 it.title = host.s(if (bg) Str.task_background else Str.task_subagent) } }
         val goal = p.str("goal").ifBlank { p.str("preview") }
@@ -224,6 +234,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 if (bg && ro.messages.none { it.role == "system" }) ro.messages.add(0, UiMsg("system", p.str("task_id")))
                 if (body.isNotBlank()) roAppend(ro) { m -> m.copy(text = body, steps = m.steps + Step("text", "", body)) }
                 ro.streaming = false
+                taskChats.remove(tk)   // the task is finished: no more events; the card keeps the transcript
                 if (ro !== host.cur) ro.unread = true }
         }
         val card = UiMsg("task", ro.title ?: "", uid = "task:" + System.identityHashCode(ro), task = TaskInfo(key, if (bg) "bg" else "sa", status, started, ended, ro, ref = ref))
@@ -244,7 +255,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 } else {
                     withTimeout(8000) { host.gatewayCallOf(c, "subagent.interrupt", JSONObject().put("session_id", sid).put("subagent_id", t.ref)) }.optBoolean("found", false)
                 }
-            }.getOrDefault(false)
+            }.onFailure { if (c === host.cur) host.error = host.s(Str.stop_failed, it.message ?: "?") }.getOrDefault(false)
             if (killed) markStopped(c, t)
             if (t.kind == "proc") runCatching { pollProcs(c, sid) }   // the process row now reports its exit
         }
@@ -259,7 +270,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     // ---- background terminal processes: progress cards -------------------------------------------------------------
     // The gateway lists a session's processes (RPC process.list); the relay (POST /bgtasks) parses progress from their output.
     // Polled every 3s only while the app is in the foreground, the chat is the open one and a process is still running.
-    private val procJobs = HashMap<Chat, kotlinx.coroutines.Job>()
+    private val procJobs = java.util.concurrent.ConcurrentHashMap<Chat, kotlinx.coroutines.Job>()
 
     fun kickProcPoll(c: Chat) {
         if (c.readOnly || c.liveId == null || !host.hasKey || procJobs[c]?.isActive == true) return
@@ -269,7 +280,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 if (!runCatching { pollProcs(c, sid) }.getOrDefault(false) && !c.streaming) break   // keep looking while a turn runs: the process may not exist yet
                 delay(3000)
             }
-        }
+        }.also { j -> j.invokeOnCompletion { procJobs.remove(c, j) } }
     }
 
     /** One poll; true while any process of the session is still running. */
@@ -277,7 +288,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val r = withTimeout(8000) { host.gatewayCallOf(c, "process.list", JSONObject().put("session_id", sid)) }
         val arr = r.optJSONArray("processes") ?: return false
         val rows = (0 until arr.length()).map { arr.getJSONObject(it) }.filter { row ->
-            row.str("status") == "running" || c.messages.any { it.task?.key == "proc:" + row.str("session_id") } }
+            row.str("status") == "running" || c.messages.any { it.task?.key == "proc:" + row.str("session_id") && it.task?.status == "running" } }
         if (rows.isEmpty()) return false
         val prog = fetchBgProgress(c.hostId, rows)
         rows.forEach { applyProc(c, it, prog[it.str("session_id")]) }
@@ -293,7 +304,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 val a = JSONObject(r.body!!.string()).optJSONArray("tasks") ?: JSONArray()
                 (0 until a.length()).map { a.getJSONObject(it) }.associateBy { it.str("id") }
             }
-        }.getOrDefault(emptyMap())
+        }.onFailure { platform.log("bgProgress", "hostId=$hostId: ${it.message}") }.getOrDefault(emptyMap())
     }
 
     private fun applyProc(c: Chat, row: JSONObject, pr: JSONObject?) {
@@ -322,6 +333,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val i = c.messages.indexOfFirst { it.uid == card.uid }
         if (i >= 0) { if (c.messages[i].task != card.task) c.messages[i] = card }
         else placeCard(c, card)
+        if (!running) taskChats.remove(System.identityHashCode(c).toString() + key)   // finished: stop tracking; the card keeps its transcript
     }
 
 
@@ -339,7 +351,12 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     }
 
     fun sendMessage(text: String, atts: List<Attachment>, c: Chat = host.cur) {
-        if (c.streaming || (text.isBlank() && atts.isEmpty())) return
+        if (text.isBlank() && atts.isEmpty()) return
+        if (c.streaming) {
+            // A flag left set by a lost reply is cleared; a turn that may really be live refuses the send, visibly.
+            if (!staleStreaming(c)) { blocked(c, host.s(Str.send_blocked_running)); return }
+            c.streaming = false; c.localTurnAt = 0L; c.status = null
+        }
         host.noteSent(text, atts)
         val shown = (atts.map { if (it.isImage) "🖼️ ${it.name}" else "📎 ${it.name}" } + text).filter { it.isNotBlank() }.joinToString("\n")
         val msg = UiMsg("user", shown, resend = text)
@@ -356,16 +373,21 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 val prompt = Internal.stripFiles(text, found)
                 val all = atts + files
                 val g = host.gatewayOf(c)
-                try { submit(g, host.ensureLive(g, c), prompt, all, c) }
-                catch (e: CancellationException) { throw e
-                } catch (e: Exception) {
-                    // Stale live session (e.g. the gateway reaped it while the agent was busy): re-attach once and resend.
-                    if (c.id == null) throw e
-                    c.liveId = null; submit(g, host.ensureLive(g, c), prompt, all, c)
+                // One id per user send: every retry reuses it, so a prompt that reached the server before the ack was lost is not run twice.
+                val subId = UUID.randomUUID().toString()
+                try { submit(g, host.ensureLive(g, c), prompt, all, c, subId) }
+                catch (e: Exception) {
+                    if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                    // Retry once, same submission id, only for a dropped/unreachable connection (no server answer)
+                    // or a stale live session the PC reaped. Any other server error is final.
+                    if (c.id == null || !(isConnectionFailure(e) || isStaleSession(e))) throw e
+                    // Drop the dead live id, re-attach, resend.
+                    c.liveId = null; submit(g, host.ensureLive(g, c), prompt, all, c, subId)
                 }
             }
             catch (e: Exception) {
-                c.streaming = false; c.status = null
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                c.streaming = false; c.localTurnAt = 0L; c.status = null
                 val i = c.messages.indexOfFirst { it.uid == msg.uid }
                 if (i >= 0) c.messages[i] = c.messages[i].copy(failed = true)
                 if (c === host.cur) host.fail(e)
@@ -375,13 +397,79 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     }
 
 
+    // ---- stale "streaming" flags ----
+    /** Last gateway event per chat (identity keys). Feeds the stale checks below. */
+    // Written from gateway and coroutine threads: concurrent maps keyed by chat (Chat has identity equality); compound check-then-act runs under stateLock.
+    private val lastEventAt = java.util.concurrent.ConcurrentHashMap<Chat, Long>()
+    private val watchdogs = java.util.concurrent.ConcurrentHashMap<Chat, kotlinx.coroutines.Job>()
+    private val stateLock = Any()
+    private val deferredReloads: MutableSet<Chat> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Chat, Boolean>())
+
+    /** A remote turn is live: its stored transcript is reloaded when it completes (see message.complete / error / watchdog). */
+    fun deferReload(c: Chat) { deferredReloads.add(c) }
+    fun takeDeferredReload(c: Chat): Boolean = deferredReloads.remove(c)
+
+    /** Call when a chat is closed: cancels its watchdog and drops its stale-check state. */
+    fun forgetChat(c: Chat) = synchronized(stateLock) { watchdogs.remove(c)?.cancel(); lastEventAt.remove(c); deferredReloads.remove(c) }
+    private val STALE_SEND_MS = 30_000L
+    private val STALL_MS = 120_000L
+
+    /** A send is refused only while a turn may be live: no event for [STALE_SEND_MS] and no turn this client started means the flag is stale. */
+    private fun staleStreaming(c: Chat): Boolean =
+        !c.ownTurnLive() && System.currentTimeMillis() - (lastEventAt[c] ?: 0L) > STALE_SEND_MS
+
+    /** Shows a refused send: the error bar when [c] is on screen, else a note in its transcript. */
+    private fun blocked(c: Chat, msg: String) { if (c === host.cur) host.error = msg else c.messages.add(UiMsg("system", msg)) }
+
+    /** While [c] streams, look every 15 s. After [STALL_MS] without a gateway event, ask the gateway (session.resume) whether a turn still runs;
+     *  when it says idle the flag is cleared. A gateway that does not answer leaves the flag alone (the connection layer handles drops). */
+    private fun armWatchdog(c: Chat) {
+        synchronized(stateLock) {
+            lastEventAt.putIfAbsent(c, System.currentTimeMillis())
+            if (watchdogs[c]?.isActive == true) return
+            watchdogs[c] = scope.launch {
+                while (c.streaming) {
+                    delay(15_000)
+                    if (!c.streaming) break
+                    if (System.currentTimeMillis() - (lastEventAt[c] ?: 0L) < STALL_MS) continue
+                    val sid = c.liveId
+                    val running: Boolean? = if (sid == null) false else runCatching {
+                        withTimeout(8000) { host.gatewayCallOf(c, "session.resume", JSONObject().put("session_id", sid).put("omit_messages", true)) }.optBoolean("running")
+                    }.getOrNull()
+                    if (running == null) continue
+                    if (running) { lastEventAt[c] = System.currentTimeMillis(); continue }
+                    platform.log("chatSync", "watchdog: no event for ${STALL_MS / 1000}s, gateway reports idle; clearing streaming session=${c.id}")
+                    c.streaming = false; c.localTurnAt = 0L; c.status = null; dropEmpty(c)
+                    if (takeDeferredReload(c)) host.reloadTranscript(c)
+                }
+            }.also { j -> j.invokeOnCompletion { synchronized(stateLock) { watchdogs.remove(c, j); lastEventAt.remove(c) } } }
+        }
+    }
+
     /** True when the agent already did tool work after message [idx]: a retry then just says "continue" instead of repeating the request. */
     fun agentWorkedAfter(c: Chat, idx: Int): Boolean = idx >= 0 && c.messages.drop(idx + 1).takeWhile { it.role != "user" }
         .any { it.role == "assistant" && (it.tools.isNotEmpty() || it.steps.any { st -> st.kind != "thinking" && st.kind != "text" }) }
 
-    suspend fun submit(g: GatewayWs, sid: String, text: String, atts: List<Attachment>, c: Chat) {
+    /** True when the request never got an answer: a dropped or unreachable connection, or a timeout. A server error is not one. */
+    private fun isConnectionFailure(e: Throwable): Boolean = when (e) {
+        is ApiException -> e.unreachable      // raised before the frame was sent
+        is TimeoutCancellationException -> true
+        is java.io.IOException -> true
+        else -> false
+    }
+
+    /** True when the PC no longer has the chat's live session (reaped or expired). Matched on the server's reason text. */
+    private fun isStaleSession(e: Throwable): Boolean {
+        if (e !is ApiException) return false
+        val m = e.message?.lowercase() ?: return false
+        return "session not found" in m || "unknown session" in m || "session expired" in m || "expired session" in m ||
+            "4004" in m
+    }
+
+    suspend fun submit(g: GatewayWs, sid: String, text: String, atts: List<Attachment>, c: Chat, submissionId: String = UUID.randomUUID().toString()) {
         if (c === host.cur) host.error = null
-        c.streaming = true; c.status = null
+        c.localTurnAt = System.currentTimeMillis(); c.streaming = true; c.status = null
+        lastEventAt[c] = System.currentTimeMillis(); armWatchdog(c)
         val messages = c.messages
         messages.add(UiMsg("assistant", ""))
         try {
@@ -392,24 +480,32 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
             val files = atts.filter { !it.isImage }.joinToString("") {
                 if (it.pcPath != null) "File `${it.name}` was uploaded to this PC at: ${it.pcPath}\n\n"
                 else "File `${it.name}`:\n```\n${it.payload}\n```\n\n" }
-            val p = JSONObject().put("session_id", sid).put("text", files + text).put("submission_id", UUID.randomUUID().toString())
+            val p = JSONObject().put("session_id", sid).put("text", files + text).put("submission_id", submissionId)
             g.call("prompt.submit", p)
             c.createdHere = false
-        } catch (e: Exception) { c.streaming = false; dropEmpty(c); throw e }
+        } catch (e: Exception) { c.streaming = false; c.localTurnAt = 0L; dropEmpty(c); throw e }
     }
 
 
+    /** The chat holding a pending request: the current chat first, else the chat that raised it (its alert may have opened it). */
+    private fun pendingOwner(pending: (Chat) -> Boolean): Chat? = (listOf(host.cur) + host.chats).firstOrNull(pending)
+
     fun answerApproval(choice: String) {
-        val c = host.cur; val a = c.approval ?: return; c.approval = null; host.platform.clearAlerts(c.id, "approval")
+        val c = pendingOwner { it.approval != null } ?: return
+        val a = c.approval ?: return; c.approval = null; host.platform.clearAlerts(c.id, "approval")
         if (a.gen == null) { host.respond(a.reqId, JSONObject().put("choice", choice)); return }
         scope.launch { runCatching { host.gatewayOf(c).call("approval.respond", JSONObject().put("session_id", c.liveId)
             .put("execution_generation", a.gen).put("prompt_id", a.reqId).put("choice", choice)) }.onFailure { host.fail(it) } }
     }
     fun answerClarify(answers: Map<String, String>?) {
-        val chat = host.cur; val c = chat.clarify ?: return; chat.clarify = null; host.platform.clearAlerts(chat.id, "clarify")
+        val chat = pendingOwner { it.clarify != null } ?: return
+        val c = chat.clarify ?: return; chat.clarify = null; host.platform.clearAlerts(chat.id, "clarify")
         if (c.gen != null) {
+            // Same payload the non-canonical path sends: every answer keyed by question id, plus the joined text for the single "answer" field.
+            val all = answers.orEmpty()
             scope.launch { runCatching { host.gatewayOf(chat).call("clarify.respond", JSONObject().put("session_id", chat.liveId)
-                .put("execution_generation", c.gen).put("prompt_id", c.reqId).put("answer", answers?.values?.firstOrNull().orEmpty())) }
+                .put("execution_generation", c.gen).put("prompt_id", c.reqId).put("answer", all.values.joinToString("\n"))
+                .put("answers", JSONObject(all))) }
                 .onFailure { host.fail(it) } }
             return
         }

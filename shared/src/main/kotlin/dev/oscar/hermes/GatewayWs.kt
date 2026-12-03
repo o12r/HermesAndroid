@@ -9,6 +9,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.URI
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -28,9 +29,10 @@ class GatewayWs(
         val u = URI(relayUrl.trim().trimEnd('/'))
         if (u.scheme == "http" && !ApiClient.isTailscaleHost(u.host ?: ""))
             throw ApiException("Plain http is only allowed to Tailscale or private LAN addresses")
-        relayUrl.trim().trimEnd('/').replaceFirst("http", "ws") + "/ws?profile=" + profile
+        relayUrl.trim().trimEnd('/').replaceFirst("http", "ws") + "/ws?profile=" + URLEncoder.encode(profile, "UTF-8").replace("+", "%20")
     }
-    private val http = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
+    // Shares the app's pool and dispatcher. close() only closes this socket; the shared dispatcher is never shut down.
+    private val http: OkHttpClient = SharedHttp.client.newBuilder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
         .pingInterval(pingSec, TimeUnit.SECONDS).build()
     private val ids = AtomicInteger(0)
     companion object { /** Set from the power mode before connecting: balanced 30 s, saver 60 s. */ @Volatile var pingSec = 30L }
@@ -54,8 +56,8 @@ class GatewayWs(
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { fail(null) }
         })
-        withTimeout(70_000) { ready.await() }
-        call("client.capabilities", JSONObject().put("server_requests", true))
+        withTimeout(15_000) { ready.await() }
+        call("client.capabilities", JSONObject().put("server_requests", true), timeoutMs = 10_000)
     }
 
     private fun fail(why: String?) {

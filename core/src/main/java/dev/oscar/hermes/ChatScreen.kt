@@ -132,7 +132,13 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                 if (!near) return@collect
                 val before = list.firstVisibleItemIndex
                 val off = list.firstVisibleItemScrollOffset
-                val added = vm.c.msg.loadOlder(chat)
+                val added = try {
+                    runCatching { vm.c.msg.loadOlder(chat) }.getOrElse { e ->
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        vm.c.error = e.message ?: e.toString()
+                        0
+                    }
+                } finally { chat.loadingOlder = false }
                 if (added > 0) {
                     kotlinx.coroutines.delay(32)   // let the list lay out the prepended rows
                     if (list.firstVisibleItemIndex == before) list.scrollToItem(before + added, off)
@@ -159,17 +165,17 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                 Text(vm.c.currentTitle ?: stringResource(if (vm.c.currentId == null) R.string.new_chat else R.string.chat), maxLines = 1, softWrap = false,
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.combinedClickable(onDoubleClick = { if (vm.c.currentId != null) renamingTitle = true }) {})
-                val proj = vm.c.proj.projects.find { p ->
+                val proj = vm.c.projectsOf(chat.hostId.ifBlank { vm.c.activeHostId() }, chat.profile).find { p ->
                     (chat.projectId != null && p.id == chat.projectId) || (vm.c.currentId != null && vm.c.currentId in p.sessionIds)
                 }?.let { p -> if (p.isHome) stringResource(R.string.home) else p.name }
                 Text(listOfNotNull(chat.profile, proj).joinToString(" › "), style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary, maxLines = 1, softWrap = false)
             } }, onRefresh = { vm.c.conn.refreshChat() })
         if (renamingTitle) {
-            var t by remember { mutableStateOf(vm.c.currentTitle ?: "") }
+            var t by remember(vm.c.currentId) { mutableStateOf(vm.c.currentTitle ?: "") }
             AlertDialog(onDismissRequest = { renamingTitle = false }, title = { Text(stringResource(R.string.rename)) },
                 text = { OutlinedTextField(t, { t = it }, singleLine = true) },
-                confirmButton = { TextButton(onClick = { vm.c.currentId?.let { vm.c.msg.rename(Session(it, null, null, null, 0, null), t) }; renamingTitle = false }) { Text(stringResource(R.string.save)) } },
+                confirmButton = { TextButton(onClick = { vm.c.currentId?.let { vm.c.msg.rename(Session(it, null, null, null, 0, null), t, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }, vm.c.cur.profile) }; renamingTitle = false }) { Text(stringResource(R.string.save)) } },
                 dismissButton = { TextButton(onClick = { renamingTitle = false }) { Text(stringResource(R.string.cancel)) } })
         }
         if (vm.c.conn.chatRefreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -238,7 +244,7 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { full = false }) { Icon(Icons.Default.CloseFullscreen, stringResource(R.string.collapse_editor)) }
                         Text(stringResource(R.string.expand_editor), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        Button(onClick = { full = false; vm.c.msg.send(chat.draft); chat.draft = "" }, enabled = chat.draft.isNotBlank()) {
+                        Button(onClick = { full = false; vm.sendFrom(chat, chat.draft); chat.draft = "" }, enabled = chat.draft.isNotBlank()) {
                             Text(stringResource(if (vm.c.streaming) R.string.steer else R.string.send)) }
                     }
                     val fr = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -266,14 +272,14 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                     IconButton(onClick = { full = true }, small) { Icon(Icons.Default.OpenInFull, stringResource(R.string.expand_editor)) }
                     if (vm.c.streaming) IconButton(onClick = { vm.c.msg.stop() }, small) { Icon(Icons.Default.Stop, stringResource(R.string.stop)) }
                     // Queue: send after the running turn ends.
-                    if (vm.c.streaming && chat.draft.isNotBlank()) IconButton(onClick = { vm.c.queueMsg(chat.draft); chat.draft = "" }, small) {
+                    if (vm.c.streaming && chat.draft.isNotBlank()) IconButton(onClick = { vm.queueFrom(chat, chat.draft); chat.draft = "" }, small) {
                         Icon(Icons.Default.Schedule, stringResource(R.string.queue)) }
                 } else if (vm.c.streaming) {
                     // One line while streaming: stop only, no steer.
                     IconButton(onClick = { vm.c.msg.stop() }, small) { Icon(Icons.Default.Stop, stringResource(R.string.stop)) }
                 }
                 // While Hermes works, Send steers the running turn instead of waiting (only when expanded).
-                if (chat.draft.isNotBlank() || (!vm.c.streaming && vm.c.attachments.isNotEmpty())) IconButton(onClick = { vm.c.msg.send(chat.draft); chat.draft = "" }, small) {
+                if (chat.draft.isNotBlank() || (!vm.c.streaming && vm.c.attachments.isNotEmpty())) IconButton(onClick = { vm.sendFrom(chat, chat.draft); chat.draft = "" }, small) {
                     Icon(Icons.AutoMirrored.Filled.Send, stringResource(if (vm.c.streaming) R.string.steer else R.string.send)) }
             }
         }

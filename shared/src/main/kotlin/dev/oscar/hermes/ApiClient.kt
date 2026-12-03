@@ -73,6 +73,11 @@ object Steps {
     }
 }
 
+/** The app's one HTTP client, so calls share the connection pool. Per-call timeouts come from newBuilder(), which keeps the pool. */
+object SharedHttp {
+    val client: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build() }
+}
+
 class ApiException(msg: String, val unreachable: Boolean = false) : IOException(msg)
 
 /**
@@ -80,7 +85,9 @@ class ApiException(msg: String, val unreachable: Boolean = false) : IOException(
  * Every request carries `profile`; the relay mints a single-use gateway ticket per request.
  */
 class ApiClient(relayUrl: String, private val profile: String, private val key: String) {
-    private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+    private val http = SharedHttp.client
+    /** Health probes: 8 s total, so a dead relay can't hold the connection UI for the 60 s default. */
+    private val probe: OkHttpClient by lazy { http.newBuilder().callTimeout(8, TimeUnit.SECONDS).build() }
     private val json = "application/json".toMediaType()
     private val root: String = run {
         val u = URI(relayUrl.trim())
@@ -95,9 +102,9 @@ class ApiClient(relayUrl: String, private val profile: String, private val key: 
     private fun req(path: String, q: Map<String, String> = emptyMap()) =
         Request.Builder().url(url(path, q)).header("Authorization", "Bearer $key")
 
-    private suspend fun call(r: Request): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun call(r: Request, client: OkHttpClient = http): JSONObject = withContext(Dispatchers.IO) {
         try {
-            http.newCall(r).execute().use { resp ->
+            client.newCall(r).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) throw ApiException(errorText(resp.code, body))
                 if (body.isBlank()) JSONObject() else JSONObject(body)
@@ -108,14 +115,30 @@ class ApiClient(relayUrl: String, private val profile: String, private val key: 
     /** The PC's private LAN addresses (relay GET /lan), default-route adapter first. */
     suspend fun lanIps(): List<String> = call(req("/lan").build()).optJSONArray("ips")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
 
-    suspend fun health(): String = call(Request.Builder().url("$root/health").build()).optString("relay")
+    suspend fun health(): String = call(Request.Builder().url("$root/health").build(), probe).optString("relay")
 
     /** The relay's whole /health object: relay name, and the PC's computer name as "host" (newer relays). */
-    suspend fun healthInfo() = call(Request.Builder().url("$root/health").build())
+    suspend fun healthInfo() = call(Request.Builder().url("$root/health").build(), probe)
 
+    /** Every session the gateway lists, paged (server page max 100). The gateway's default listing hides archived,
+     *  hidden and sub-agent rows; this call cannot ask for those. Pinned back-fills can repeat across pages: dedupe by id. */
     suspend fun sessions(): List<Session> {
-        val a = call(req("/api/sessions", mapOf("limit" to "100", "order" to "recent")).build()).optJSONArray("sessions") ?: JSONArray()
-        return (0 until a.length()).map { a.getJSONObject(it) }.map {
+        val rows = LinkedHashMap<String, JSONObject>()
+        var offset = 0
+        for (pageNo in 0 until 200) {   // hard cap: 200 pages x 100 rows
+            val body = call(req("/api/sessions", mapOf("limit" to "100", "offset" to "$offset", "order" to "recent")).build())
+            val a = body.optJSONArray("sessions") ?: body.optJSONArray("data") ?: JSONArray()
+            var added = 0
+            for (i in 0 until a.length()) {
+                val o = a.optJSONObject(i) ?: continue
+                if (rows.putIfAbsent(o.optString("id"), o) == null) added++
+            }
+            val more = if (body.has("has_more")) body.optBoolean("has_more") else a.length() >= 100
+            // Stop on: no more pages, an empty page, or a page that added no new ids (loop guard).
+            if (!more || a.length() == 0 || added == 0) break
+            offset += a.length()
+        }
+        return rows.values.map {
             Session(it.getString("id"), it.optStringOrNull("title"), it.optStringOrNull("preview"),
                 it.optDouble("last_active").takeIf { d -> !d.isNaN() }, it.optInt("message_count"), it.optStringOrNull("source"))
         }
@@ -127,18 +150,20 @@ class ApiClient(relayUrl: String, private val profile: String, private val key: 
         val a = JSONArray()
         val seen = HashSet<Int>()
         var offset = 0
-        while (true) {
+        // Gateway clamps limit to 500 (verified live); we ask for 100. Stop on has_more=false, an empty page, or no new rows.
+        for (pageNo in 0 until 200) {
             // include_compacted=true: the DISPLAY view, so rows archived by context compaction are returned too.
-            val page = call(req("/api/sessions/$id/messages", mapOf("limit" to "500", "offset" to "$offset", "order" to "oldest", "include_compacted" to "true")).build())
-                .optJSONArray("messages") ?: JSONArray()
+            val body = call(req("/api/sessions/$id/messages", mapOf("limit" to "100", "offset" to "$offset", "order" to "oldest", "include_compacted" to "true")).build())
+            val page = body.optJSONArray("messages") ?: JSONArray()
+            var added = 0
             for (k in 0 until page.length()) {
                 val row = page.optJSONObject(k) ?: continue
                 val rid = row.optInt("id", 0)
                 if (rid > 0 && !seen.add(rid)) continue   // de-dup by id across pages
-                a.put(row)
+                a.put(row); added++
             }
             offset += page.length()
-            if (page.length() < 500) break
+            if (!moreIn(body) || page.length() == 0 || added == 0) break
         }
         return fold(a)
     }
@@ -203,23 +228,30 @@ class ApiClient(relayUrl: String, private val profile: String, private val key: 
     private fun isTurnStart(r: JSONObject?): Boolean =
         r != null && r.optString("role") == "user" && r.optString("display_kind") != "hidden"
 
+    /** Gateway pages carry has_more when they have it; without the field, keep paging until an empty page. */
+    private fun moreIn(body: JSONObject): Boolean = !body.has("has_more") || body.optBoolean("has_more")
+
     /** The newest [turns] user turns ending [beforeOffset] rows back from the newest (0 = the newest turns).
      *  Uses order=latest (offset counts back from the newest row; rows come back chronological). The window is cut at
      *  the [turns]-th user row from the end, so it always starts on a turn boundary. */
     suspend fun messagesPage(id: String, turns: Int, beforeOffset: Int = 0): HistoryPage {
         val want = turns.coerceAtLeast(1)
-        val chunkRows = 200
+        val chunkRows = 100
         val chunks = ArrayList<JSONArray>()     // newest chunk first; rows inside a chunk are chronological
         var fetched = 0
         var userRows = 0
         var exhausted = false
-        while (true) {
-            val page = call(req("/api/sessions/$id/messages", mapOf("limit" to "$chunkRows", "offset" to "${beforeOffset + fetched}",
-                "order" to "latest", "include_compacted" to "true")).build()).optJSONArray("messages") ?: JSONArray()
+        for (pageNo in 0 until 200) {
+            val body = call(req("/api/sessions/$id/messages", mapOf("limit" to "$chunkRows", "offset" to "${beforeOffset + fetched}",
+                "order" to "latest", "include_compacted" to "true")).build())
+            val page = body.optJSONArray("messages") ?: JSONArray()
             chunks.add(page)
             fetched += page.length()
             for (k in 0 until page.length()) if (isTurnStart(page.optJSONObject(k))) userRows++
-            if (page.length() < chunkRows) { exhausted = true; break }
+            // Stop on an empty page, when the gateway says no more, or when returned+offset reaches its total (if sent).
+            // A short page alone does not stop: the next page may still hold rows.
+            val total = body.optInt("total", -1)
+            if (page.length() == 0 || !moreIn(body) || (total >= 0 && beforeOffset + fetched >= total)) { exhausted = true; break }
             if (userRows >= want) break
         }
         val all = ArrayList<JSONObject>()

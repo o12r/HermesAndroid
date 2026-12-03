@@ -39,6 +39,8 @@ interface Platform {
     fun saveToDownloads(file: java.io.File, name: String): String
     /** Modified/added time (ms) of a saved file, or Long.MAX_VALUE when unknown. */
     fun fileTime(uri: String): Long
+    /** [fileTime] for callers on the main thread: the default runs it on IO. Platforms may override it. */
+    suspend fun fileTimeAsync(uri: String): Long = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { fileTime(uri) }
     /** Opens the phone file at absolute [path] for upload; null when it does not exist or this app cannot read it. */
     fun openFile(path: String): AttachmentSource?
 }

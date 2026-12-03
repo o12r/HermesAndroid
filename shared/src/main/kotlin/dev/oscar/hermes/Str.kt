@@ -71,4 +71,11 @@ object Str {
     const val file_not_found_all_files = "file_not_found_all_files"
     const val file_no_path_help = "file_no_path_help"
     const val file_need_all_files = "file_need_all_files"
+    const val send_blocked_running = "send_blocked_running"
+    const val stop_failed = "stop_failed"
+    const val delete_failed_n = "delete_failed_n"
+    const val set_active_failed = "set_active_failed"
+    const val skill_busy = "skill_busy"
+    const val no_key_set = "no_key_set"
+    const val rst_health_timeout = "rst_health_timeout"
 }

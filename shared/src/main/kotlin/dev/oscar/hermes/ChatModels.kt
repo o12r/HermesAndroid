@@ -16,6 +16,8 @@ data class UiMsg(val role: String, val text: String, val tools: List<String> = e
     val file: String? = null,
     /** Session the file belongs to (file messages only). */
     val session: String? = null,
+    /** Host the file lives on (file messages only): its card acts on that host's relay, never the active one. */
+    val hostId: String = "",
     /** Tokens this reply used (input/output), from the PC's session totals; null if unknown. */
     val tokIn: Long? = null, val tokOut: Long? = null,
     /** Speeds measured on the phone for this reply: prompt tokens / time-to-first-token, output tokens / generation time (tok/s). */
@@ -32,7 +34,8 @@ data class TaskInfo(val key: String, val kind: String, val status: String, val s
     val percent: Double? = null, val last: String = "",
     /** Id the Force stop action needs: subagent id (kind "sa") or process id (kind "proc"); blank = not stoppable. */
     val ref: String = "")
-data class Attachment(val name: String, val isImage: Boolean, val payload: String, val pcPath: String? = null)
+/** A queued attachment. [pcPath] (a file already uploaded to the PC) belongs to [hostId], the chat's host at pick time. */
+data class Attachment(val name: String, val isImage: Boolean, val payload: String, val pcPath: String? = null, val hostId: String = "")
 data class Approval(val reqId: String, val command: String, val description: String, val choices: List<String>, val gen: Int? = null)
 data class Project(val id: String, val name: String, val path: String?, val isHome: Boolean, val isAuto: Boolean,
     val archived: Boolean, val sessionIds: List<String>, val homeCwd: String? = null)
@@ -73,6 +76,10 @@ class Chat(val profile: String, id: String?, title: String?,
     var serverEffort: String? = null
     /** Created on the phone and no prompt sent yet: the phone's model pick wins until the first turn. */
     var createdHere = false
+    /** Wall-clock ms when this client submitted a prompt on this chat and no reply has finished yet (0 = none). Tells an own turn from a remote one. */
+    var localTurnAt = 0L
+    /** True while a turn this client submitted is in flight. Bounded, so a missed message.complete cannot block reloads forever. */
+    fun ownTurnLive(): Boolean = localTurnAt > 0 && System.currentTimeMillis() - localTurnAt < 10 * 60_000L
     var effort by mutableStateOf("")
     /** Context in use / context window of the PC session (0 = unknown). */
     var ctxUsed by mutableStateOf(0L)

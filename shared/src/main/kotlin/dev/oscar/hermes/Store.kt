@@ -74,6 +74,15 @@ interface Store {
     fun setModelFor(profile: String, v: String)
     fun effortFor(profile: String): String
     fun setEffortFor(profile: String, v: String)
+    /** Host-wide model/effort (key "<host>"): one value for every profile of the host; the profile argument is ignored. */
+    fun modelFor(hostId: String, profile: String): String = modelFor(profile)
+    fun setModelFor(hostId: String, profile: String, v: String) = setModelFor(profile, v)
+    fun effortFor(hostId: String, profile: String): String = effortFor(profile)
+    fun setEffortFor(hostId: String, profile: String, v: String) = setEffortFor(profile, v)
+    /** Last opened chat as "hostId\tprofile\tprojectId" (projectId may be empty). Persisted by the platform; default = not kept. */
+    fun lastOpenedRaw(): String? = null
+    fun setLastOpenedRaw(v: String) {}
+
     /** One global default thinking effort; used by a profile/chat with no effort of its own. "" = server default. */
     fun defaultEffort(): String = ""
     fun setDefaultEffort(v: String) {}
@@ -98,6 +107,9 @@ interface Store {
     fun setSnap(hostId: String, profile: String, json: String)
     fun ctxCache(hostId: String, profile: String): String?
     fun setCtxCache(hostId: String, profile: String, json: String)
+    /** Last transcript window of one chat (JSON), per host, profile and session. Null = none. */
+    fun transcriptCache(hostId: String, profile: String, sid: String): String? = null
+    fun setTranscriptCache(hostId: String, profile: String, sid: String, json: String) {}
     fun profileOrder(hostId: String): List<String>
     fun setProfileOrder(hostId: String, v: List<String>)
     fun profileCache(hostId: String): List<Pair<String, String>>

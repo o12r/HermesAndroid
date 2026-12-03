@@ -194,7 +194,7 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
             vm.c.updateStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
             "about" -> {
-                Text("Hermes Android " + vm.c.updates.currentName + " (" + vm.c.updates.currentCode + ")", style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.about_version, vm.c.updates.currentName, vm.c.updates.currentCode), style = MaterialTheme.typography.titleSmall)
                 Text(stringResource(R.string.about_text), style = MaterialTheme.typography.bodyMedium)
                 Text("https://github.com/o12r/HermesAndroid", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }

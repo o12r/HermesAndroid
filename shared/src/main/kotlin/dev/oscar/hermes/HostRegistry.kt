@@ -19,12 +19,16 @@ class HostRegistry(private val store: Store) {
         selected = store.activeHostId
     }
 
-    fun hosts(): List<Host> = list.toList()
-    fun host(id: String): Host? = list.firstOrNull { it.id == id }
+    fun hosts(): List<Host> = synchronized(this) { list.toList() }
+    fun host(id: String): Host? = synchronized(this) { list.firstOrNull { it.id == id } }
+
+    private val removedListeners = ArrayList<(String) -> Unit>()
+    /** Called after a host is removed; the owner drops that host's chats, tabs and cached lists. */
+    fun onHostRemoved(f: (String) -> Unit) { synchronized(this) { removedListeners.add(f) } }
 
     /** Selected host for the per-host screens (PC, admin, skills, files, stats, virtual display); unknown or unset = first host. */
     val activeHostId: String?
-        get() = (list.firstOrNull { it.id == selected } ?: list.firstOrNull())?.id
+        get() = synchronized(this) { (list.firstOrNull { it.id == selected } ?: list.firstOrNull())?.id }
     fun activeHost(): Host? = activeHostId?.let { host(it) }
     fun selectHost(id: String) {
         if (host(id) == null) return
@@ -33,18 +37,26 @@ class HostRegistry(private val store: Store) {
     }
 
     fun addHost(name: String, key: String, addresses: List<Address> = emptyList()): Host {
-        val h = Host(newHostId(), name.trim(), key.trim(), normalizeAddresses(addresses))
-        commit(list.toList() + h)
-        if (selected == null) selectHost(h.id)
-        return h
+        synchronized(this) {
+            val h = Host(newHostId(), name.trim(), key.trim(), normalizeAddresses(addresses))
+            commit(list.toList() + h)
+            if (selected == null) selectHost(h.id)
+            return h
+        }
     }
 
     /** Removes the host and its per-host caches and pins. */
     fun removeHost(id: String) {
-        if (host(id) == null) return
-        commit(list.filter { it.id != id })
-        healthNames.remove(id)
-        store.forgetHost(id)
+        val listeners = synchronized(this) {
+            if (host(id) == null) return
+            commit(list.filter { it.id != id })
+            synchronized(healthNames) { healthNames.remove(id) }
+            // The selection moves to the first remaining host (or nothing when none is left).
+            if (selected == id) { selected = list.firstOrNull()?.id; selected?.let { store.activeHostId = it } }
+            store.forgetHost(id)
+            removedListeners.toList()
+        }
+        listeners.forEach { it(id) }
     }
 
     fun renameHost(id: String, name: String) = edit(id) { it.copy(name = name.trim()) }
@@ -53,11 +65,13 @@ class HostRegistry(private val store: Store) {
 
     /** Adds an address at the end of the host's list. False if it is blank, already there, or the host is unknown. */
     fun addAddress(hostId: String, url: String, note: String? = null): Boolean {
-        val u = normalizeUrl(url)
-        val h = host(hostId) ?: return false
-        if (u.isEmpty() || h.addresses.any { it.url == u }) return false
-        edit(hostId) { it.copy(addresses = normalizeAddresses(it.addresses + Address(u, note))) }
-        return true
+        synchronized(this) {     // read-check-commit under one lock: concurrent edits cannot drop each other
+            val u = normalizeUrl(url)
+            val h = host(hostId) ?: return false
+            if (u.isEmpty() || h.addresses.any { it.url == u }) return false
+            edit(hostId) { it.copy(addresses = normalizeAddresses(it.addresses + Address(u, note))) }
+            return true
+        }
     }
 
     fun removeAddress(hostId: String, url: String) {
@@ -81,7 +95,7 @@ class HostRegistry(private val store: Store) {
     /** The host that owns this address, or null. */
     fun hostOfAddress(url: String): Host? {
         val u = normalizeUrl(url)
-        return list.firstOrNull { h -> h.addresses.any { it.url == u } }
+        return synchronized(this) { list.firstOrNull { h -> h.addresses.any { it.url == u } } }
     }
 
     /** The address of [hostId] that answered last (transient; null = none yet). */
@@ -97,17 +111,19 @@ class HostRegistry(private val store: Store) {
     /** Name from the relay's /health, used when the host has no name of its own (transient). */
     fun setHealthName(hostId: String, name: String?) {
         val n = name?.trim()?.takeIf { it.isNotEmpty() }
-        if (n == null) healthNames.remove(hostId) else healthNames[hostId] = n
+        synchronized(healthNames) { if (n == null) healthNames.remove(hostId) else healthNames[hostId] = n }
     }
 
-    fun displayName(host: Host): String = host.displayName(healthNames[host.id])
+    fun displayName(host: Host): String = host.displayName(synchronized(healthNames) { healthNames[host.id] })
 
     private fun edit(id: String, f: (Host) -> Host) {
-        val cur = host(id) ?: return
-        commit(list.map { if (it.id == cur.id) f(it) else it })
+        synchronized(this) {     // the whole read-compute-commit is one step
+            val cur = host(id) ?: return
+            commit(list.map { if (it.id == cur.id) f(it) else it })
+        }
     }
 
-    private fun commit(newList: List<Host>) {
+    private fun commit(newList: List<Host>) = synchronized(this) {
         list.clear()
         list.addAll(newList)
         store.hostsJson = Host.listToJson(newList)

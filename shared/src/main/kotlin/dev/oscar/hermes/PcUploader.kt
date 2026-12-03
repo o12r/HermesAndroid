@@ -38,8 +38,6 @@ interface AttachmentSource {
 
 /** Turns a picked file into an [Attachment]: pictures inline as JPEG, everything else uploaded to the PC inbox via the relay. */
 class PcUploader(
-    private val base: () -> String,
-    private val key: () -> String?,
     private val s: (String, Array<out Any>) -> String,
     /** (file name, percent) while uploading; null when no upload is running. */
     private val onStatus: (String?, Int) -> Unit,
@@ -47,8 +45,11 @@ class PcUploader(
 ) {
     private var active = 0
     private val json = "application/json".toMediaType()
+    /** One client for every upload (derived from the shared one, longer timeouts for big chunks). */
+    private val http: OkHttpClient by lazy { SharedHttp.client.newBuilder().readTimeout(120, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS).build() }
 
-    suspend fun read(src: AttachmentSource, base: () -> String = this.base, key: () -> String? = this.key): Attachment {
+    /** [base] and [key] are the relay of the chat's own host: the caller always passes them, never a default host. */
+    suspend fun read(src: AttachmentSource, base: () -> String, key: () -> String?): Attachment {
         if (src.mime.startsWith("image/")) {
             try {
                 src.imageJpeg()?.let { return Attachment(src.name.substringBeforeLast('.') + ".jpg", true, "data:image/jpeg;base64," + encodeBase64(it)) }
@@ -62,7 +63,6 @@ class PcUploader(
         val k = key0() ?: throw ApiException(s(Str.err_set_key, emptyArray()))
         val base = base0().trimEnd('/')
         val name = src.name
-        val http = OkHttpClient.Builder().readTimeout(120, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS).build()
         synchronized(this) { active++ }
         onStatus(name, 0)
         try {

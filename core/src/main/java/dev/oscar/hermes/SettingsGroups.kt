@@ -27,6 +27,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -101,14 +103,16 @@ private fun entryOf(o: JSONObject?): Pair<String?, String?> = o?.let {
 @Composable
 fun ModelSettingsGroup(vm: ChatViewModel) {
     val cur = vm.c.proj.modelSettings
-    LaunchedEffect(vm.c.store.profile) { vm.c.proj.loadModelSettings(); vm.c.proj.loadCtxSettings(); if (vm.c.proj.modelOptions == null) vm.c.proj.loadMeta() }
+    // Host + profile: switching either reloads the models and rebuilds the editable state.
+    val hid = vm.c.activeHostId(); val prof = hostProfile(vm, hid)
+    LaunchedEffect(hid, prof) { vm.c.proj.loadModelSettings(); vm.c.proj.loadCtxSettings(); if (vm.c.proj.modelOptions == null) vm.c.proj.loadMeta() }
     // Compression model lives in the context settings; shown here too (unless the PC already lists it as an auxiliary task).
     val ctx = vm.c.proj.ctxSettings
     fun ctxStr(k: String) = ctx?.opt(k)?.takeIf { it != JSONObject.NULL }?.toString()?.takeIf { it.isNotBlank() }
-    var comp by remember(ctx) { mutableStateOf(ctxStr("compression_provider") to ctxStr("compression_model")) }
+    var comp by remember(ctx, hid, prof) { mutableStateOf(ctxStr("compression_provider") to ctxStr("compression_model")) }
     val compInAux = cur?.optJSONObject("auxiliary")?.has("compression") == true
     // Local editable entries keyed by slot ("main", "delegation", "aux:<task>"), value = (provider, model).
-    val slots = remember(cur) { mutableStateMapOf<String, Pair<String?, String?>>().apply {
+    val slots = remember(cur, hid, prof) { mutableStateMapOf<String, Pair<String?, String?>>().apply {
         put("main", entryOf(cur?.optJSONObject("main")))
         put("delegation", entryOf(cur?.optJSONObject("delegation")))
         cur?.optJSONObject("auxiliary")?.let { aux ->
@@ -116,8 +120,8 @@ fun ModelSettingsGroup(vm: ChatViewModel) {
         }
     } }
     fun effOf(o: JSONObject?) = o?.opt("reasoning_effort")?.takeIf { it != JSONObject.NULL }?.toString().orEmpty()
-    val effs = remember(cur) { mutableStateMapOf<String, String>().apply {
-        put("main", effOf(cur?.optJSONObject("main")).ifBlank { vm.c.store.effortFor(vm.c.store.profile) })
+    val effs = remember(cur, hid, prof) { mutableStateMapOf<String, String>().apply {
+        put("main", effOf(cur?.optJSONObject("main")).ifBlank { vm.c.store.effortFor(hid, prof) })
         put("delegation", effOf(cur?.optJSONObject("delegation")))
         put("aux:compression", effOf(cur?.optJSONObject("auxiliary")?.optJSONObject("compression")))
         cur?.optJSONObject("auxiliary")?.let { aux -> aux.keys().forEach { t -> put("aux:$t", effOf(aux.optJSONObject(t))) } }
@@ -129,15 +133,16 @@ fun ModelSettingsGroup(vm: ChatViewModel) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.effort_short), style = MaterialTheme.typography.bodyMedium)
                 ChoiceField(effs[slot].orEmpty(), SecureStore.EFFORTS.map { it to it.ifBlank { defLbl } }) { e ->
-                    effs[slot] = e; if (slot == "main") vm.c.store.setEffortFor(vm.c.store.profile, e) }
+                    effs[slot] = e; if (slot == "main") vm.c.store.setEffortFor(hid, prof, e) }
             }
         }
     }
     var saving by remember { mutableStateOf(false) }
-    LaunchedEffect(vm.c.proj.modelBusy) { if (saving && !vm.c.proj.modelBusy) saving = false }
+    val saveScope = rememberCoroutineScope()
+    val busy = saving || vm.c.proj.modelBusy
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(stringResource(R.string.models_this_profile, vm.c.store.profile.ifBlank { "default" }), style = MaterialTheme.typography.bodySmall)
-        if (vm.c.proj.modelBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text(stringResource(R.string.models_this_host, vm.c.conn.registry.host(hid)?.let { vm.c.conn.registry.displayName(it) } ?: hid), style = MaterialTheme.typography.bodySmall)
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         vm.c.proj.modelError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         if (cur != null) {
             Row2("main", stringResource(R.string.model_main), slots["main"]) { p, m -> slots["main"] = p to m }
@@ -163,13 +168,20 @@ fun ModelSettingsGroup(vm: ChatViewModel) {
                 slots.keys.filter { it.startsWith("aux:") }.forEach { k -> aux.put(k.removePrefix("aux:"), putEntry(k, slots[k]).getJSONObject(k)) }
                 if (!compInAux && ctx != null) aux.put("compression", JSONObject().put("reasoning_effort", effs["aux:compression"]?.takeIf { it.isNotBlank() } ?: JSONObject.NULL))
                 o.put("auxiliary", aux)
-                saving = true; vm.c.proj.loadModelSettings(o, vm.c.store.profile, all)
-                if (ctx != null && !compInAux && (comp.first != ctxStr("compression_provider") || comp.second != ctxStr("compression_model")))
-                    vm.c.proj.loadCtxSettings(JSONObject().put("compression_provider", comp.first ?: JSONObject.NULL).put("compression_model", comp.second ?: JSONObject.NULL))
+                val compChanged = ctx != null && !compInAux && (comp.first != ctxStr("compression_provider") || comp.second != ctxStr("compression_model"))
+                val compBody = JSONObject().put("compression_provider", comp.first ?: JSONObject.NULL).put("compression_model", comp.second ?: JSONObject.NULL)
+                saving = true
+                // Sequential: the compression save runs after the model save; one busy flag covers both, reset in finally.
+                saveScope.launch {
+                    try {
+                        vm.c.proj.loadModelSettings(o, hostProfile(vm, vm.c.activeHostId()), all)?.join()
+                        if (compChanged) vm.c.proj.loadCtxSettings(compBody)?.join()
+                    } finally { saving = false }
+                }
             }
             var confirmAll by remember { mutableStateOf(false) }
-            Button(enabled = !vm.c.proj.modelBusy, onClick = { doSave(false) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.save)) }
-            OutlinedButton(enabled = !vm.c.proj.modelBusy, onClick = { confirmAll = true }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.models_apply_all)) }
+            Button(enabled = !busy, onClick = { doSave(false) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.save)) }
+            OutlinedButton(enabled = !busy, onClick = { confirmAll = true }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.models_apply_all)) }
             if (confirmAll) AlertDialog(onDismissRequest = { confirmAll = false }, title = { Text(stringResource(R.string.models_apply_all)) },
                 text = { Text(stringResource(R.string.models_apply_all_confirm)) },
                 confirmButton = { TextButton(onClick = { confirmAll = false; doSave(true) }) { Text(stringResource(R.string.save)) } },
@@ -393,7 +405,8 @@ private fun AdvancedDelegationBody(vm: ChatViewModel) {
     val cur = p.advDeleg
     val defLbl = stringResource(R.string.default_)
     val noneLbl = stringResource(R.string.advdeleg_none)
-    var sel by remember { mutableStateOf(vm.c.store.profile) }
+    // Host-wide: no profile picker; the host's first profile is the one the PC routing is read from and written to.
+    val sel = hostProfile(vm, vm.c.activeHostId())
     LaunchedEffect(sel) { p.loadAdvDeleg(sel) }
     val ready = cur != null && cur.optString("profile") == sel
     val others = cur?.optJSONArray("others")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
@@ -433,8 +446,6 @@ private fun AdvancedDelegationBody(vm: ChatViewModel) {
             Text(stringResource(R.string.advdeleg_title), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
             InfoIcon(stringResource(R.string.advdeleg_title), stringResource(R.string.advdeleg_info))
         }
-        Text(stringResource(R.string.advdeleg_profile), style = MaterialTheme.typography.bodyMedium)
-        ChoiceField(sel, allProfiles.map { it to it }) { sel = it }
         if (p.advBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
         p.advError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         if (ready) {

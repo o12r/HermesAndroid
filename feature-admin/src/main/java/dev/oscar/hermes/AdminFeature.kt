@@ -65,7 +65,7 @@ class AdminFeature : UiFeature {
     private val lastProfile = HashMap<String, String>()
     fun rememberProfile(hostId: String, profile: String) { lastProfile[hostId] = profile }
 
-    /** Profiles of [hostId] in the user's order: that host's own list, else its cache. Never the global profile. */
+    /** Profiles of [hostId] in the user's order: that host's own list, else its cache. Never another host's list. */
     fun profilesOf(hostId: String): List<String> {
         val ordered = hub.conn.connection(hostId)?.orderedProfiles?.map { it.first }.orEmpty()
         return ordered.ifEmpty { hub.profilesOf(hostId) }

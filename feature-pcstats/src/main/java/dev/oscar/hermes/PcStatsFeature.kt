@@ -38,7 +38,7 @@ class PcStatsFeature : UiFeature {
     val store get() = hub.store
     override fun attach(hub: ChatController) { this.hub = hub }
     @Composable override fun Slot(vm: ChatViewModel, name: String) {
-        if (name == "pc.top") { PcStatsBar(vm); PcRestartCard(vm) }
+        if (name == "pc.top") { PcStatsBar(vm); PcRestartCard(vm, activeId()) }
     }
 
     /** History per host: the PC page shows the active host's entries (see [pcStats]). */
@@ -78,26 +78,28 @@ class PcStatsFeature : UiFeature {
         }.getOrNull()
     }
 
-    /** Phone-triggered PC restart. True when the relay accepted it and, for relay/tray (the relay goes down), it answers /health again within 60 s. */
-    suspend fun restartPc(t: PcRestart.Target, hostId: String = activeId()): Boolean = withContext(Dispatchers.IO) {
-        val key = hub.relayKeyOf(hostId) ?: return@withContext false
+    /** Phone-triggered PC restart. Ok when the relay accepted it and, for relay/tray (the relay goes down), it answers /health again within 60 s; otherwise [PcRestart.Outcome.error] says why. */
+    suspend fun restartPc(t: PcRestart.Target, hostId: String): PcRestart.Outcome = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: return@withContext PcRestart.Outcome(false, hub.s(Str.err_set_key))
         val base = hub.relayBaseOf(hostId)
         val http = hub.relayFor(hostId).http
-        if (!PcRestart.request(http, base, key, t)) return@withContext false
-        if (t == PcRestart.Target.GATEWAY) true // the relay stays up: nothing to wait for
-        else PcRestart.waitHealthy(http, base, afterMs = 3000)
+        val r = PcRestart.requestResult(http, base, key, t)
+        if (!r.ok) return@withContext r
+        if (t == PcRestart.Target.GATEWAY) PcRestart.Outcome(true) // the relay stays up: nothing to wait for
+        else if (PcRestart.waitHealthy(http, base, afterMs = 3000)) PcRestart.Outcome(true)
+        else PcRestart.Outcome(false, hub.s(Str.rst_health_timeout))
     }
 
-    /** Phone-triggered PC reboot or shutdown (the PC goes down in 15 s). True when the relay accepted it. */
-    suspend fun powerPc(t: PcRestart.PowerTarget, hostId: String = activeId()): Boolean = withContext(Dispatchers.IO) {
-        val key = hub.relayKeyOf(hostId) ?: return@withContext false
-        PcRestart.power(hub.relayFor(hostId).http, hub.relayBaseOf(hostId), key, t)
+    /** Phone-triggered PC reboot or shutdown (the PC goes down in 15 s). Ok when the relay accepted it; else the reason. */
+    suspend fun powerPc(t: PcRestart.PowerTarget, hostId: String): PcRestart.Outcome = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: return@withContext PcRestart.Outcome(false, hub.s(Str.err_set_key))
+        PcRestart.powerResult(hub.relayFor(hostId).http, hub.relayBaseOf(hostId), key, t)
     }
 
-    /** Cancels a pending PC reboot or shutdown. True when the relay accepted the cancel. */
-    suspend fun abortPowerPc(hostId: String = activeId()): Boolean = withContext(Dispatchers.IO) {
-        val key = hub.relayKeyOf(hostId) ?: return@withContext false
-        PcRestart.powerAbort(hub.relayFor(hostId).http, hub.relayBaseOf(hostId), key)
+    /** Cancels a pending PC reboot or shutdown. Ok when the relay accepted the cancel; else the reason. */
+    suspend fun abortPowerPc(hostId: String): PcRestart.Outcome = withContext(Dispatchers.IO) {
+        val key = hub.relayKeyOf(hostId) ?: return@withContext PcRestart.Outcome(false, hub.s(Str.err_set_key))
+        PcRestart.powerAbortResult(hub.relayFor(hostId).http, hub.relayBaseOf(hostId), key)
     }
 }
 

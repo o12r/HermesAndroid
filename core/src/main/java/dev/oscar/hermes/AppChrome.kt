@@ -127,34 +127,12 @@ fun Banner(vm: ChatViewModel) {
     }
 }
 
+/** Profile order editor for one host: drag a row by its handle; the order is saved to that host when the drag ends. */
 @Composable
-fun ProfileMenu(vm: ChatViewModel) {
-    var open by remember { mutableStateOf(false) }
-    // Profiles of the active host only; picking one opens a chat on that host (the global profile is not changed).
-    val hid = vm.c.activeHostId()
-    val reg = vm.c.conn.registry
-    val host = reg.host(hid)
-    val multi = reg.hosts().size > 1
-    val profiles = vm.c.conn.connection(hid)?.orderedProfiles ?: vm.c.conn.orderedProfiles
-    Box {
-        AssistChip(onClick = { open = true; vm.c.conn.scanProfiles() }, label = { Text(vm.c.cur.profile) }, leadingIcon = { Icon(Icons.Default.Person, null, Modifier.size(18.dp)) })
-        DropdownMenu(open, { open = false }) {
-            if (multi && host != null) Text(reg.displayName(host), style = MaterialTheme.typography.labelSmall,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
-            profiles.forEach { (p, desc) -> DropdownMenuItem(text = { Column { Text(p)
-                    if (desc.isNotBlank()) Text(desc, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant) } },
-                onClick = { open = false; vm.c.openSession(hid, p, null) }, modifier = Modifier.widthIn(max = 360.dp),
-                trailingIcon = { if (p == vm.c.cur.profile && vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() } == hid) Icon(Icons.Default.Check, null) }) }
-        }
-    }
-}
-
-/** Profile order editor: drag a row by its handle; the order is saved when the drag ends. */
-@Composable
-fun ReorderProfiles(vm: ChatViewModel, modifier: Modifier = Modifier) {
-    val order = remember { mutableStateListOf<String>().apply { addAll(vm.c.conn.orderedProfiles.map { it.first }) } }
+fun ReorderProfiles(vm: ChatViewModel, hostId: String, modifier: Modifier = Modifier) {
+    val conn = vm.c.conn.connection(hostId)
+    val names = conn?.orderedProfiles?.map { it.first }.orEmpty()
+    val order = remember(hostId, names) { mutableStateListOf<String>().apply { addAll(names) } }
     var dragging by remember { mutableStateOf<String?>(null) }
     var off by remember { mutableFloatStateOf(0f) }
     val rowH = 52.dp
@@ -170,8 +148,8 @@ fun ReorderProfiles(vm: ChatViewModel, modifier: Modifier = Modifier) {
                 Text(prof, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = cs.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Icon(Icons.Default.DragHandle, null, Modifier.size(40.dp).padding(8.dp).pointerInput(prof) {
                     detectDragGestures(onDragStart = { dragging = prof; off = 0f },
-                        onDragEnd = { dragging = null; off = 0f; vm.c.conn.saveProfileOrder(order.toList()) },
-                        onDragCancel = { dragging = null; off = 0f; vm.c.conn.saveProfileOrder(order.toList()) }) { c, d ->
+                        onDragEnd = { dragging = null; off = 0f; conn?.saveProfileOrder(order.toList()) },
+                        onDragCancel = { dragging = null; off = 0f; conn?.saveProfileOrder(order.toList()) }) { c, d ->
                         c.consume(); off += d.y
                         val i = order.indexOf(prof)
                         if (off > hPx / 2 && i < order.lastIndex) { order.add(i + 1, order.removeAt(i)); off -= hPx }

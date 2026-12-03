@@ -87,7 +87,7 @@ fun Bubble(m: UiMsg, vm: ChatViewModel, live: Boolean = false) {
     if (m.role == "task" && m.task != null) { TaskCard(m.task!!, { vm.c.msg.openTask(m.task!!) }); return }
     if (m.role == "file") {
         Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-            FileBubble(m.text, m.file, vm.c.pc.fileProgress[m.text], onCancel = { vm.c.pc.cancelDownload(m.text) }, onDownload = { u -> vm.c.pc.exportInbox(m.text, u, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) }) { vm.c.pc.saveInbox(m.text, m.session, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) } }
+            FileBubble(m.text, m.file, vm.c.pc.fileProgress[m.text], onCancel = { vm.c.pc.cancelDownload(m.text) }, onDownload = { u -> vm.c.pc.exportInbox(m.text, u, m.hostId.ifEmpty { vm.c.activeHostId() }) }) { vm.c.pc.saveInbox(m.text, m.session, m.hostId.ifEmpty { vm.c.activeHostId() }) } }
         return
     }
     val user = m.role == "user"
@@ -178,8 +178,10 @@ fun ReplyText(raw: String, live: Boolean, vm: ChatViewModel, placeholder: Boolea
 fun InlineFile(name: String, vm: ChatViewModel) {
     val pc = vm.c.pc
     val sid = vm.c.cur.id.orEmpty()
-    val key = "$sid|$name"
-    val known = pc.fileUris[key]
+    val hid = vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }
+    // Same key PcController writes: fileKey(hostId, profileOf(hostId, sid), sid, name). The open chat is cur, so its profile matches; the profile-less key covers a file saved while the chat was closed.
+    val key = pc.fileKey(hid, vm.c.cur.profile, sid, name)
+    val known = pc.fileUris[key] ?: pc.fileUris[pc.fileKey(hid, null, sid, name)]
     val stored = remember(key) { pc.store.sessionFiles(sid).lastOrNull { it.first == name }?.second }
     val uri = (known ?: stored)?.takeIf { it.isNotBlank() }
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
@@ -219,11 +221,18 @@ fun StepsView(steps: List<Step>, live: Boolean = false) {
                                 Text((if (outOpen) "▾ " else "▸ ") + stringResource(R.string.steps_output), style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { outOpen = !outOpen }.padding(top = 4.dp))
                                 if (outOpen) Text(stOut, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                                if (outOpen) Text("▴ " + stringResource(R.string.steps_collapse), style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { outOpen = false }.padding(top = 2.dp))
                             }
                         }
                     }
                 }
             }
+        }
+        // Collapse at the bottom of the expanded block too (the header toggle is far up on long blocks).
+        Row(Modifier.clickable { userOpen = false }.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.ExpandLess, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(" " + stringResource(R.string.steps_collapse), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         }
     } }
 }

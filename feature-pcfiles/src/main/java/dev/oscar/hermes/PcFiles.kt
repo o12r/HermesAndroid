@@ -30,7 +30,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
+import android.content.Context
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+/** Phone file -> a folder on [hostId]'s PC (the page's host). Throws ApiException("exists") when the name is taken and [overwrite] is false. */
+private suspend fun uploadPicked(ctx: Context, vm: ChatViewModel, hostId: String, uri: Uri, folder: String, overwrite: Boolean) {
+    val cr = ctx.contentResolver
+    var name = "file"
+    withContext(Dispatchers.IO) { cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) name = it.getString(0) ?: name } }
+    vm.c.pc.fsUpload(name, { cr.openInputStream(uri) ?: throw java.io.IOException("cannot open $uri") }, folder, overwrite, hostId)
+}
 
 /** [path] is the full path when the relay sends one (drives, Quick access); else folder path + [name]. */
 data class FsEntry(val name: String, val dir: Boolean, val size: Long, val mtime: Long, val path: String? = null)
@@ -41,10 +53,12 @@ private fun joinPath(base: String, name: String) = if (base.endsWith("\\")) base
  *  otherwise a file manager: open folders, download to the phone, upload, rename, delete, new folder. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (String) -> Unit, onClose: () -> Unit, asPage: Boolean = false) {
+fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (String) -> Unit, onClose: () -> Unit, asPage: Boolean = false, hostId: String = "") {
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    // Keyed by the active host: the page works on that host only; switching host reloads it from that host's home.
+    val hid = hostId.ifBlank { vm.c.activeHostId() }
     var path by remember { mutableStateOf("") }
     var parent by remember { mutableStateOf<String?>(null) }
     var items by remember { mutableStateOf<List<FsEntry>>(emptyList()) }
@@ -64,18 +78,16 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
         scope.launch {
             busy = true; err = null
             try {
-                val j = vm.c.pc.fsJson("list", JSONObject().put("path", p))
+                val j = vm.c.pc.fsJson("list", JSONObject().put("path", p), hid)
                 path = j.optString("path"); typed = path; parent = if (j.isNull("parent")) null else j.optString("parent")
                 items = parse(j.optJSONArray("items")); quick = if (path.isEmpty()) parse(j.optJSONArray("quick")) else emptyList()
-                if (!pick) vm.c.pc.filesPath = path
+                if (!pick) vm.c.pc.setFilesPath(hid, path)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { if (fallback && p.isNotEmpty()) { load("") } else err = e.message ?: e.toString() }
             finally { busy = false }
         }
     }
-    // Keyed by the active host: switching host reloads the browser from that host's home, never another host's folder.
-    val hid = vm.c.activeHostId()
-    LaunchedEffect(hid) { load((if (pick) start else vm.c.pc.filesPath).orEmpty(), fallback = true) }
+    LaunchedEffect(hid) { load((if (pick) start else vm.c.pc.filesPathOf(hid)).orEmpty(), fallback = true) }
     BackHandler(asPage && path.isNotEmpty()) { load(parent ?: "") }
 
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
@@ -86,7 +98,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
             busy = true
             try {
                 for (u in uris) {
-                    try { vm.fsUpload(u, path, false) } catch (e: ApiException) { if (e.message == "exists") overwrite = u else throw e }
+                    try { uploadPicked(ctx, vm, hid, u, path, false) } catch (e: ApiException) { if (e.message == "exists") overwrite = u else throw e }
                 }
                 toast(ctx.getString(R.string.pf_uploaded)); load(path)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -155,7 +167,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
                                 menuFor = null
                                 scope.launch {
                                     busy = true
-                                    try { vm.fsDownload(full, e.name); toast(ctx.getString(R.string.pf_downloaded, e.name)) }
+                                    try { vm.c.pc.fsDownload(full, e.name, hid); toast(ctx.getString(R.string.pf_downloaded, e.name)) }
                                     catch (x: kotlinx.coroutines.CancellationException) { throw x }
                                     catch (x: Exception) { err = x.message ?: x.toString() }
                                     finally { busy = false }
@@ -166,7 +178,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
                             onClick = {
                                 menuFor = null
                                 scope.launch {
-                                    try { vm.c.pc.fsJson(if (section == "quick") "unpin" else "pin", JSONObject().put("path", full)); load(path) }
+                                    try { vm.c.pc.fsJson(if (section == "quick") "unpin" else "pin", JSONObject().put("path", full), hid); load(path) }
                                     catch (x: kotlinx.coroutines.CancellationException) { throw x }
                                     catch (x: Exception) { err = x.message ?: x.toString() }
                                 }
@@ -209,8 +221,8 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
                 val n = name.trim(); nameDlg = null
                 scope.launch {
                     try {
-                        if (kind == "new") vm.c.pc.fsJson("mkdir", JSONObject().put("path", joinPath(path, n)))
-                        else vm.c.pc.fsJson("rename", JSONObject().put("path", joinPath(path, old!!)).put("new", n))
+                        if (kind == "new") vm.c.pc.fsJson("mkdir", JSONObject().put("path", joinPath(path, n)), hid)
+                        else vm.c.pc.fsJson("rename", JSONObject().put("path", joinPath(path, old!!)).put("new", n), hid)
                         load(path)
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (e: Exception) { err = e.message ?: e.toString() }
@@ -225,7 +237,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
             confirmButton = { TextButton(onClick = {
                 deleting = null
                 scope.launch {
-                    try { vm.c.pc.fsJson("delete", JSONObject().put("path", joinPath(path, e.name))); load(path) }
+                    try { vm.c.pc.fsJson("delete", JSONObject().put("path", joinPath(path, e.name)), hid); load(path) }
                     catch (x: kotlinx.coroutines.CancellationException) { throw x }
                     catch (x: Exception) { err = x.message ?: x.toString() }
                 }
@@ -238,7 +250,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
             confirmButton = { TextButton(onClick = {
                 overwrite = null
                 scope.launch {
-                    try { vm.fsUpload(u, path, true); load(path) }
+                    try { uploadPicked(ctx, vm, hid, u, path, true); load(path) }
                     catch (x: kotlinx.coroutines.CancellationException) { throw x }
                     catch (x: Exception) { err = x.message ?: x.toString() }
                 }

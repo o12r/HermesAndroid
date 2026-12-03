@@ -85,15 +85,25 @@ class AndroidPlatform(private val app: Application, private val store: Store) : 
         } catch (e: Exception) { cr.delete(uri, null, null); throw e }
         return uri.toString()
     }
+    /** content:// times by uri. The ContentResolver query blocks, so repeats are served from here; entries expire so an edited file is seen again. */
+    private val fileTimes = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+    private val fileTimeTtlMs = 300_000L
     override fun fileTime(uri: String): Long = runCatching {
         if (uri.isBlank()) return Long.MAX_VALUE
         MediaCache.fileOf(app, uri)?.let { return it.lastModified() }
+        val now = android.os.SystemClock.elapsedRealtime()
+        fileTimes[uri]?.let { (at, t) -> if (now - at < fileTimeTtlMs) return t }
+        val t = queryFileTime(uri) ?: return Long.MAX_VALUE
+        fileTimes[uri] = now to t
+        t
+    }.getOrNull() ?: Long.MAX_VALUE
+    private fun queryFileTime(uri: String): Long? {
         val u = Uri.parse(uri)
-        app.contentResolver.query(u, null, null, null, null)?.use { q ->
+        return app.contentResolver.query(u, null, null, null, null)?.use { q ->
             if (!q.moveToFirst()) return@use null
             val ms = q.getColumnIndex("last_modified").takeIf { it >= 0 }?.let { q.getLong(it) }?.takeIf { it > 0 }
             val sec = listOf("date_modified", "date_added").map { q.getColumnIndex(it) }.firstOrNull { it >= 0 }?.let { q.getLong(it) * 1000 }?.takeIf { it > 0 }
             ms ?: sec
         }
-    }.getOrNull() ?: Long.MAX_VALUE
+    }
 }
