@@ -646,4 +646,9 @@
     <string name="rst_health_timeout">The PC relay did not answer within 60 s after the restart.</string>
     <string name="no_key_set">Set the API key in Settings</string>
     <string name="about_version">Hermes Android %1$s (%2$d)</string>
+    <string name="pair_paste_hint">On the PC: tray icon → Show pairing QR code → click the QR code to copy the link. Paste it here. The link works once and expires after 5 minutes.</string>
+    <string name="pair_link_label">Pairing link</string>
+    <string name="pair_button">Pair</string>
+    <string name="pair_busy">Pairing…</string>
+    <string name="host_pair_again">Pair again</string>
 </resources>

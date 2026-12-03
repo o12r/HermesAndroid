@@ -1,5 +1,6 @@
 package dev.oscar.hermes
 
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -29,7 +30,6 @@ import androidx.compose.ui.unit.dp
 /** One dialog of the connection page (only one is open at a time). */
 sealed class HostDlg {
     data class Rename(val hostId: String) : HostDlg()
-    data class Key(val hostId: String) : HostDlg()
     data class AddAddress(val hostId: String) : HostDlg()
     data class Note(val hostId: String, val url: String) : HostDlg()
     data class Merge(val hostId: String) : HostDlg()
@@ -135,7 +135,7 @@ fun HostCard(vm: ChatViewModel, host: Host, onDlg: (HostDlg) -> Unit) {
                 Spacer(Modifier.width(6.dp))
                 Text(if (host.apiKey.isNotBlank()) "••••••••  " + stringResource(R.string.host_key_saved) else stringResource(R.string.host_key_none),
                     Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
-                TextButton(onClick = { onDlg(HostDlg.Key(hid)) }) { Text(stringResource(R.string.host_edit_key)) }
+                TextButton(onClick = { onDlg(HostDlg.NewHost) }) { Text(stringResource(R.string.host_pair_again)) }
             }
             HorizontalDivider()
             host.addresses.forEachIndexed { i, a -> AddressRow(vm, host, i, a.url, a.note, onDlg) }
@@ -196,7 +196,6 @@ private fun AddressRow(vm: ChatViewModel, host: Host, index: Int, url: String, n
 fun HostDialogs(vm: ChatViewModel, dlg: HostDlg?, onClose: () -> Unit) {
     when (val d = dlg ?: return) {
         is HostDlg.Rename -> RenameDialog(vm, d.hostId, onClose)
-        is HostDlg.Key -> KeyDialog(vm, d.hostId, onClose)
         is HostDlg.AddAddress -> AddAddressDialog(vm, d.hostId, onClose)
         is HostDlg.Note -> NoteDialog(vm, d.hostId, d.url, onClose)
         is HostDlg.Merge -> MergeDialog(vm, d.hostId, onClose)
@@ -214,22 +213,6 @@ private fun RenameDialog(vm: ChatViewModel, hid: String, onClose: () -> Unit) {
     AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.host_rename)) },
         text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text(stringResource(R.string.srv_name_label)) }) },
         confirmButton = { TextButton(onClick = { vm.c.conn.setHostName(hid, name.trim()); onClose() }) { Text(stringResource(R.string.srv_save)) } },
-        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.cancel)) } })
-}
-
-@Composable
-private fun KeyDialog(vm: ChatViewModel, hid: String, onClose: () -> Unit) {
-    val h = vm.c.conn.registry.host(hid) ?: return
-    var key by remember(hid) { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.api_key)) },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(vm.c.conn.registry.displayName(h), style = MaterialTheme.typography.labelSmall)
-            OutlinedTextField(key, { key = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                visualTransformation = PasswordVisualTransformation(),
-                supportingText = { Text(stringResource(if (h.apiKey.isNotBlank()) R.string.key_saved else R.string.key_new)) })
-        } },
-        confirmButton = { TextButton(onClick = { vm.c.conn.registry.setHostKey(hid, key.trim()); applyHostChange(vm, hid); onClose() },
-            enabled = key.isNotBlank()) { Text(stringResource(R.string.srv_save)) } },
         dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.cancel)) } })
 }
 
@@ -315,25 +298,39 @@ private fun DeleteDialog(vm: ChatViewModel, hid: String, onClose: () -> Unit) {
         dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.cancel)) } })
 }
 
+/** Pair with a PC: paste the link shown under the tray's pairing QR code (hermes://pair?v=2&...). */
 @Composable
 private fun NewHostDialog(vm: ChatViewModel, onClose: () -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var key by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.host_new)) },
+    var link by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var err by remember { mutableStateOf<String?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    AlertDialog(onDismissRequest = { if (!busy) onClose() }, title = { Text(stringResource(R.string.host_new)) },
         text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(name, { name = it }, singleLine = true, label = { Text(stringResource(R.string.srv_name_label)) })
-            OutlinedTextField(key, { key = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                label = { Text(stringResource(R.string.api_key)) }, supportingText = { Text(stringResource(R.string.key_new)) })
-            OutlinedTextField(url, { url = it }, singleLine = true, label = { Text(stringResource(R.string.host_add_addr)) },
-                placeholder = { Text("http://192.168.1.20:8643") })
+            Text(stringResource(R.string.pair_paste_hint), style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(link, { link = it; err = null }, enabled = !busy, modifier = Modifier.fillMaxWidth(), maxLines = 4,
+                label = { Text(stringResource(R.string.pair_link_label)) }, placeholder = { Text("hermes://pair?v=2&code=...") },
+                isError = err != null, supportingText = err?.let { e -> { Text(e) } })
         } },
-        confirmButton = { TextButton(enabled = key.isNotBlank(), onClick = {
-            val u = typedUrl(url)
-            val h = vm.c.conn.registry.addHost(name.trim(), key.trim(), if (u.isEmpty()) emptyList() else listOf(Address(u)))
-            if (vm.c.conn.registry.activeHostId == null) vm.c.conn.registry.selectHost(h.id)
-            applyHostChange(vm, h.id); onClose() }) { Text(stringResource(R.string.srv_save)) } },
-        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.cancel)) } })
+        confirmButton = { TextButton(enabled = link.isNotBlank() && !busy, onClick = {
+            busy = true
+            scope.launch {
+                val conn = vm.c.conn
+                conn.notice = null
+                val e = conn.pairFromLink(link.trim())
+                busy = false
+                if (e != null) { err = conn.s(e); return@launch }
+                val msg = when {
+                    conn.notice == "host_pair_auto_merged" -> ctx.getString(R.string.host_pair_auto_merged)
+                    conn.pendingPair != null -> null          // the pair dialog asks next
+                    else -> ctx.getString(R.string.paired)
+                }
+                conn.notice = null
+                msg?.let { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show() }
+                onClose()
+            } }) { Text(stringResource(if (busy) R.string.pair_busy else R.string.pair_button)) } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text(stringResource(R.string.cancel)) } })
 }
 
 /** A scanned relay: add it as a new host, or as another address of an existing host. Nothing is saved before this. */

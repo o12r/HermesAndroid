@@ -647,4 +647,9 @@
     <string name="skill_busy">另一项技能更改仍在进行，请稍后再试。</string>
     <string name="no_key_set">请先在设置中填写 API 密钥</string>
     <string name="about_version">Hermes Android %1$s（%2$d）</string>
+    <string name="pair_paste_hint">在电脑上：托盘图标 → 显示配对二维码 → 点击二维码复制链接，粘贴到这里。链接只能用一次，5 分钟后失效。</string>
+    <string name="pair_link_label">配对链接</string>
+    <string name="pair_button">配对</string>
+    <string name="pair_busy">正在配对…</string>
+    <string name="host_pair_again">重新配对</string>
 </resources>
