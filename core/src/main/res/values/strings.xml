@@ -25,7 +25,6 @@
     <string name="tasks_chip">Background tasks</string>
     <string name="attach">Attach</string>
     <string name="image">Image</string>
-    <string name="text_file">Text file</string>
     <string name="message_hint">Message Hermes…</string>
     <string name="stop">Stop</string>
     <string name="send">Send</string>
@@ -35,8 +34,6 @@
     <string name="thinking">Thinking: %1$s</string>
     <string name="default_">default</string>
     <string name="model_default">Default: %1$s</string>
-    <string name="server_url">Server URL (PC relay)</string>
-    <string name="server_url_help">The PC relay (hermes-phone-relay.py), e.g. %1$s</string>
     <string name="api_key">API key</string>
     <string name="allow_lan">Allow plain HTTP on the local network</string>
     <string name="allow_lan_help">Needed for LAN / USB-tethering / VM addresses (10.x, 172.16-31.x, 192.168.x). Tailscale works without it.</string>
@@ -47,12 +44,10 @@
     <string name="key_saved">A key is saved (encrypted with Android Keystore). Leave blank to keep it.</string>
     <string name="key_new">Stored encrypted with Android Keystore.</string>
     <string name="profile">Profile</string>
-    <string name="test_paths">Test all paths</string>
     <string name="unreachable">unreachable</string>
     <string name="in_use">in use</string>
     <string name="path_lan">LAN / wired</string>
     <string name="path_other">Other</string>
-    <string name="save_test">Save &amp; test connection</string>
     <string name="appearance">Appearance</string>
     <string name="theme_system">System</string>
     <string name="theme_light">Light</string>
@@ -120,9 +115,6 @@
     <string name="cmd_sessions">Back to the session list</string>
     <string name="cmd_delete">Delete this chat (/delete confirm)</string>
     <string name="cmd_help">List commands</string>
-    <string name="lan_url">LAN address (optional)</string>
-    <string name="lan_url_help">Used when the Tailscale address doesn\'t answer, e.g. on home Wi-Fi without Tailscale.</string>
-    <string name="using_relay">Connected via %1$s</string>
     <string name="copy">Copy</string>
     <string name="copied">Copied</string>
     <string name="edit">Edit</string>
@@ -204,6 +196,12 @@
     <string name="steps_output">Output</string>
     <string name="steps_collapse">Collapse</string>
     <string name="paired">Paired with your PC</string>
+    <string name="pair_err_link">That is not a pairing link. Scan the code on the PC again.</string>
+    <string name="pair_err_code">That pairing code expired or was already used. Show a new code on the PC.</string>
+    <string name="pair_err_rate">Too many failed attempts. Wait 10 minutes, then try again.</string>
+    <string name="pair_err_unreachable">Cannot reach the PC. Check that it is on and on the same network or Tailscale.</string>
+    <string name="pair_err_other">Pairing failed. Try again with a new code.</string>
+    <string name="host_revoked">Revoked: pair again</string>
     <string name="host_pair_auto_merged">This PC is already paired; the new address was added to it.</string>
     <string name="n_update_ready">Update downloaded</string>
     <string name="n_update_ready_text">Tap to install</string>
@@ -225,14 +223,10 @@
     <string name="vdisplay">PC agent screen</string>
     <string name="vd_unavailable">Not available (update the PC relay)</string>
     <string name="vd_no_driver">Virtual display driver not installed — install it from the Hermes relay tray menu</string>
-    <string name="vd_agent_chat">Agent screen for: %1$s</string>
     <string name="queue">Queue: send when this turn ends</string>
     <string name="queued">Queued: %1$s</string>
     <string name="unqueue">Remove from queue</string>
-    <string name="vd_hint">When the agent needs a UI it opens its own virtual screen (to the right) without stealing focus, and closes it when done or when this session is closed on both the phone and the PC.</string>
     <string name="vd_close">Close</string>
-    <string name="vd_none">Not open</string>
-    <string name="vd_screen_off_hint">The main screen goes dark and your windows move to a separate virtual screen. Any key or mouse move on the PC turns it back on.</string>
     <string name="vd_screen_off_need_driver">Needs the second virtual monitor: reinstall the driver from the Hermes relay tray menu.</string>
     <string name="elevate_title">PC elevation request</string>
     <string name="elevate_body">The agent wants to run this program as administrator on your PC:</string>
@@ -257,7 +251,6 @@
     <string name="ctx_target">Compression target (0–1)</string>
     <string name="ctx_keep_last">Keep last messages</string>
     <string name="ctx_all_profiles">One set for every profile. Saved on the PC; shown here once the PC confirms.</string>
-    <string name="vd_wake_all">Turn all screens back on</string>
     <string name="vd_screen_off_this">Detach this screen (move windows to virtual)</string>
     <string name="vd_virt_off">Screen off (virtual screen)</string>
     <string name="vd_virt_off_hint">Turns ALL physical screens off at once: their windows move to a virtual screen, and the physical screens are detached. Turning it back on restores the windows. The per-screen buttons below do the same for one screen.</string>
@@ -278,7 +271,6 @@
     <string name="model_main">Main model</string>
     <string name="model_delegation">Sub-agent (delegation) model</string>
     <string name="model_auxiliary">Auxiliary models</string>
-    <string name="models_all_profiles">One set for every profile. Saved on the PC; shown here once the PC confirms.</string>
     <string name="projects_count">%1$d projects</string>
     <string name="reorder_profiles">Reorder profiles</string>
     <string name="reorder_done">Done</string>
@@ -382,8 +374,6 @@
     <string name="admin_plugin_tab">Tab %1$s</string>
     <string name="admin_version">version %1$s</string>
     <string name="admin_used_n">used %1$d×</string>
-    <string name="admin_profile_line">Profile: %1$s</string>
-    <string name="admin_profile_current">Current</string>
     <string name="admin_profile_all">All profiles</string>
     <string name="admin_loading_all">Loading all profiles…</string>
     <string name="admin_skipped">Skipped (could not load): %1$s</string>
@@ -431,14 +421,7 @@
     <string name="paste_keep">Keep as text</string>
     <string name="admin_all_profiles">All profiles</string>
     <string name="vd_dim">Dim screens</string>
-    <string name="vd_undim">Undim</string>
     <string name="vd_dim_hint">Cuts the monitors\' power only (no window or display changes); handy when a task needs no GUI. Any PC key or mouse move wakes them. Experimental.</string>
-    <string name="pc_keys_title">PC key chords</string>
-    <string name="pc_keys_hint">Tap a chip to press that chord on the PC; long-press a chip to delete it. Use ctrl/alt/shift/win plus one key (a-z, 0-9, f1-f24, arrows, media keys). The Fn key lives in firmware and cannot be simulated. For fan/performance modes with G-Helper: bind its mode switch to a chord (e.g. ctrl+shift+f10) in G-Helper\'s keyboard shortcut settings, then save the same chord here.</string>
-    <string name="pc_keys_placeholder">ctrl+alt+f10</string>
-    <string name="pc_keys_add">Save</string>
-    <string name="pc_keys_send">Send</string>
-    <string name="vd_power_title">Monitor power</string>
     <string name="pc_info">Info</string>
     <string name="file_save_downloads">Save to Downloads</string>
     <string name="default_effort">Default thinking effort</string>
@@ -453,13 +436,9 @@
     <string name="deleg_bad_number">Enter numbers only in the sub-agent fields.</string>
     <string name="deleg_info_open">More info</string>
     <string name="deleg_info_close">OK</string>
-    <string name="servers_title">Servers</string>
-    <string name="servers_add">Add server</string>
-    <string name="servers_hint">The app probes every address together and uses the fastest; when speeds are within 40 ms the one higher in the list wins. Long-press a row and drag to reorder. Dot: green = reachable, red = unreachable, grey = not tested. Addresses found by scanning are only listed; tap Add and confirm to save one. Include the port, e.g. http://192.168.1.20:8643.</string>
     <string name="effort_short">Thinking</string>
     <string name="advdeleg_title">Advanced sub-agent routing</string>
     <string name="advdeleg_info">Chooses where this profile\'s sub-agents run. Default: the normal delegation model. Model routes: sub-agents can use the named model routes you define here; the default route is used when none is named. Profile routes: sub-agents hand work to the other profiles you check, and each description tells the model when to use that profile. Applies to new sessions. Sessions already running keep their routing.</string>
-    <string name="advdeleg_profile">Profile</string>
     <string name="advdeleg_mode">Routing</string>
     <string name="advdeleg_mode_default">Default</string>
     <string name="advdeleg_mode_model">Model routes</string>
@@ -626,9 +605,7 @@
     <string name="srv_note_help">Leave empty to remove the name.</string>
     <string name="srv_save">Save</string>
     <string name="srv_pair_title">Pair with this PC?</string>
-    <string name="srv_pair_text">This phone already has a different PC or key. New address: %1$s</string>
-    <string name="srv_pair_add">Add as new server</string>
-    <string name="srv_pair_replace">Replace (use only this PC)</string>
+    <string name="srv_pair_text">This phone already has a different PC or key. New PC: %1$s</string>
     <string name="host_title">Hosts</string>
     <string name="host_hint">A host is one PC (its relay). It has one key and one or more addresses; the first reachable address is used. Addresses of the same PC (Wi-Fi, Tailscale) belong under one host.</string>
     <string name="host_online">online</string>

@@ -19,8 +19,7 @@ interface EngineHost {
     val screen: Screen
     var error: String?
     val platform: Platform
-    val relay: RelayClient
-    val hasKey: Boolean
+    val paired: Boolean
     fun s(key: String, vararg a: Any): String
     /** Heads-up notification (suppressed when the app is visible unless [force]). */
     fun alert(title: String, text: String, force: Boolean = false, profile: String? = null, session: String? = null, kind: String = "other")
@@ -33,18 +32,13 @@ interface EngineHost {
     fun reloadTranscript(c: Chat) {}
     fun sendMedia(c: Chat, rawText: String)
     fun adoptServerModel(c: Chat, info: JSONObject)
-    suspend fun gateway(profile: String): GatewayWs
-    /** The host the active session belongs to (legacy single-host calls use it). */
-    val activeHostId: String
     suspend fun gatewayOf(c: Chat): GatewayWs
     suspend fun gatewayCallOf(c: Chat, method: String, params: JSONObject): JSONObject
     fun relayFor(hostId: String): RelayClient
     suspend fun ensureLive(g: GatewayWs, c: Chat): String
     fun fail(e: Throwable)
     fun noteSent(text: String, atts: List<Attachment>)
-    fun respond(reqId: String, result: JSONObject)
     fun saveReplyStat(sid: String, text: String, v: List<Float?>)
-    suspend fun gatewayCall(profile: String, method: String, params: JSONObject): JSONObject
     /** Uploads the phone file at [path] like a picked attachment; null when it does not exist / cannot be read. */
     suspend fun uploadFile(path: String, hostId: String): Attachment?
 }
@@ -54,8 +48,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     private val platform get() = host.platform
 
     fun applyUsage(c: Chat, u: JSONObject): Pair<Long, Long>? {
-        // The gateway renamed these: session.stats (and session.usage event frames) now carry
-        // context_tokens/context_length. Keep reading the legacy names too for older frames.
+        // session.stats carries context_tokens/context_length; session.usage (and its event frames) context_used/context_max.
         val used = u.optLong("context_used", -1).takeIf { it >= 0 } ?: u.optLong("context_tokens", -1)
         val max = u.optLong("context_max", 0).takeIf { it > 0 } ?: u.optLong("context_length", 0)
         used.takeIf { it >= 0 }?.let { c.ctxUsed = it }
@@ -273,7 +266,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     private val procJobs = java.util.concurrent.ConcurrentHashMap<Chat, kotlinx.coroutines.Job>()
 
     fun kickProcPoll(c: Chat) {
-        if (c.readOnly || c.liveId == null || !host.hasKey || procJobs[c]?.isActive == true) return
+        if (c.readOnly || c.liveId == null || !host.paired || procJobs[c]?.isActive == true) return
         procJobs[c] = scope.launch {
             while (platform.visible && c === host.cur) {
                 val sid = c.liveId ?: break
@@ -367,7 +360,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 // Missing files get a note and their line is sent as plain text.
                 val files = ArrayList<Attachment>(); val found = ArrayList<String>()
                 for (p in Internal.filePaths(text)) {
-                    val a = host.uploadFile(p, c.hostId.ifEmpty { host.activeHostId })
+                    val a = host.uploadFile(p, c.hostId)
                     if (a == null) c.messages.add(UiMsg("system", host.s(if (host.platform.hasAllFiles) Str.file_not_found else Str.file_not_found_all_files, p))) else { files += a; found += p }
                 }
                 val prompt = Internal.stripFiles(text, found)
@@ -493,24 +486,17 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     fun answerApproval(choice: String) {
         val c = pendingOwner { it.approval != null } ?: return
         val a = c.approval ?: return; c.approval = null; host.platform.clearAlerts(c.id, "approval")
-        if (a.gen == null) { host.respond(a.reqId, JSONObject().put("choice", choice)); return }
         scope.launch { runCatching { host.gatewayOf(c).call("approval.respond", JSONObject().put("session_id", c.liveId)
             .put("execution_generation", a.gen).put("prompt_id", a.reqId).put("choice", choice)) }.onFailure { host.fail(it) } }
     }
     fun answerClarify(answers: Map<String, String>?) {
         val chat = pendingOwner { it.clarify != null } ?: return
         val c = chat.clarify ?: return; chat.clarify = null; host.platform.clearAlerts(chat.id, "clarify")
-        if (c.gen != null) {
-            // Same payload the non-canonical path sends: every answer keyed by question id, plus the joined text for the single "answer" field.
-            val all = answers.orEmpty()
-            scope.launch { runCatching { host.gatewayOf(chat).call("clarify.respond", JSONObject().put("session_id", chat.liveId)
-                .put("execution_generation", c.gen).put("prompt_id", c.reqId).put("answer", all.values.joinToString("\n"))
-                .put("answers", JSONObject(all))) }
-                .onFailure { host.fail(it) } }
-            return
-        }
-        host.respond(c.reqId, if (answers == null) JSONObject().put("outcome", "cancelled")
-            else JSONObject().put("answers", JSONObject(answers as Map<*, *>)).put("outcome", "submitted"))
+        // clarify.respond params are strict (extra="forbid"): only session_id, execution_generation, prompt_id, answer. Empty answer = skipped.
+        val all = answers.orEmpty()
+        scope.launch { runCatching { host.gatewayOf(chat).call("clarify.respond", JSONObject().put("session_id", chat.liveId)
+            .put("execution_generation", c.gen).put("prompt_id", c.reqId).put("answer", all.values.joinToString("\n"))) }
+            .onFailure { host.fail(it) } }
     }
 
 

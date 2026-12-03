@@ -79,7 +79,7 @@ import java.util.Date
 @Composable
 fun App(vm: ChatViewModel, recreate: () -> Unit) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.c.conn.reconnect(); vm.c.checkUpdates(manual = false) }
-    BackHandler(vm.c.screen != Screen.Sessions && vm.c.store.hasKey) {
+    BackHandler(vm.c.screen != Screen.Sessions && vm.c.store.paired) {
         if (vm.c.screen == Screen.Settings || vm.c.screen == Screen.Feature || vm.c.screen == Screen.Assets) vm.c.leavePage()
         else vm.c.openPage("sessions") }
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {

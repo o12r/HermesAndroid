@@ -165,7 +165,7 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                 Text(vm.c.currentTitle ?: stringResource(if (vm.c.currentId == null) R.string.new_chat else R.string.chat), maxLines = 1, softWrap = false,
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.combinedClickable(onDoubleClick = { if (vm.c.currentId != null) renamingTitle = true }) {})
-                val proj = vm.c.projectsOf(chat.hostId.ifBlank { vm.c.activeHostId() }, chat.profile).find { p ->
+                val proj = vm.c.projectsOf(chat.hostId, chat.profile).find { p ->
                     (chat.projectId != null && p.id == chat.projectId) || (vm.c.currentId != null && vm.c.currentId in p.sessionIds)
                 }?.let { p -> if (p.isHome) stringResource(R.string.home) else p.name }
                 Text(listOfNotNull(chat.profile, proj).joinToString(" › "), style = MaterialTheme.typography.labelSmall,

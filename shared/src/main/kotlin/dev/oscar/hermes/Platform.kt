@@ -17,6 +17,10 @@ interface Platform {
     val cacheDir: java.io.File
     /** String resource by name, in the user's chosen language. */
     fun string(key: String, vararg a: Any): String
+    /** Device name sent when pairing (the PC lists it per device). Platforms may override. */
+    fun deviceName(): String = "Hermes client"
+    /** Platform reported to the relay when pairing ("android", "windows"). */
+    fun platformName(): String = "android"
     fun alert(title: String, text: String, force: Boolean = false, profile: String? = null, session: String? = null, kind: String = "other")
     /** A reply finished while the app is in the background. Android posts it with an inline Reply action; the default is a plain alert. */
     fun notifyReply(profile: String, session: String, title: String, text: String) = alert(title, text, profile = profile, session = session, kind = "reply")

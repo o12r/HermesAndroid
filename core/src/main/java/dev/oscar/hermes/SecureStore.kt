@@ -1,7 +1,6 @@
 package dev.oscar.hermes
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -12,7 +11,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 
-/** Settings; the API key is AES-GCM encrypted with a non-exportable AndroidKeyStore key. */
+/** Settings; the per-device tokens (hosts) are AES-GCM encrypted with a non-exportable AndroidKeyStore key. */
 class SecureStore(ctx: Context) : Store {
     private val prefs = ctx.getSharedPreferences("hermes", Context.MODE_PRIVATE)
     override fun historyTurns(): Int = prefs.getInt("historyTurns", 5).coerceIn(3, 30)
@@ -20,10 +19,6 @@ class SecureStore(ctx: Context) : Store {
     override fun keyCombos(): List<String> = (prefs.getString("keyCombos", "") ?: "").split("\n").filter { it.isNotBlank() }
     override fun setKeyCombos(v: List<String>) { prefs.edit().putString("keyCombos", v.joinToString("\n")).apply() }
 
-    /** Shim over the active host: relayUrl = its first address, lanUrl = its second. No built-in address: an empty list is valid. */
-    override var relayUrl: String
-        get() = activeHostOrNull()?.addresses?.firstOrNull()?.url ?: ""
-        set(v) = setAddrAt(0, v)
     /** "system" | "light" | "dark" | "black" */
     override var clock: String
         get() = prefs.getString("clock", "system")!!
@@ -43,29 +38,20 @@ class SecureStore(ctx: Context) : Store {
     override var fontScale: Float
         get() = prefs.getFloat("fontScale", 1f)
         set(v) = prefs.edit().putFloat("fontScale", v.coerceIn(0.5f, 1.5f)).apply()
-    /** Last profile list scanned from the PC ("name\tdescription" lines): shim over the active host. */
-    override var profileCache: List<Pair<String, String>>
-        get() = profileCache(activeId())
-        set(v) = setProfileCache(activeId(), v)
     override fun profileCache(hostId: String): List<Pair<String, String>> =
         prefs.getString("profileCache.$hostId", "").orEmpty().lines().filter { it.isNotBlank() }
             .map { it.substringBefore('\t') to it.substringAfter('\t', "") }
     override fun setProfileCache(hostId: String, v: List<Pair<String, String>>) =
-        putWithMirror(hostId, "profileCache.$hostId", "profileCache",
-            v.joinToString("\n") { it.first + "\t" + it.second.replace('\n', ' ') })
-    /** Last session list + project tree per profile (JSON), so the session page opens instantly. Shims over the active host. */
+        prefs.edit().putString("profileCache.$hostId", v.joinToString("\n") { it.first + "\t" + it.second.replace('\n', ' ') }).apply()
+    /** Last session list + project tree per host and profile (JSON), so the session page opens instantly. */
     override fun lastOpenedRaw(): String? = prefs.getString("last_opened", null)
     override fun setLastOpenedRaw(v: String) { prefs.edit().putString("last_opened", v).apply() }
-    override fun snap(profile: String): String? = snap(activeId(), profile)
-    override fun setSnap(profile: String, json: String) = setSnap(activeId(), profile, json)
-    override fun ctxCache(profile: String): String? = ctxCache(activeId(), profile)
-    override fun setCtxCache(profile: String, json: String) = setCtxCache(activeId(), profile, json)
     override fun snap(hostId: String, profile: String): String? = prefs.getString("snap_${hostId}_$profile", null)
     override fun setSnap(hostId: String, profile: String, json: String) =
-        putWithMirror(hostId, "snap_${hostId}_$profile", "snap_$profile", json)
+        prefs.edit().putString("snap_${hostId}_$profile", json).apply()
     override fun ctxCache(hostId: String, profile: String): String? = prefs.getString("ctx_${hostId}_$profile", null)
     override fun setCtxCache(hostId: String, profile: String, json: String) =
-        putWithMirror(hostId, "ctx_${hostId}_$profile", "ctx_$profile", json)
+        prefs.edit().putString("ctx_${hostId}_$profile", json).apply()
     /** Transcript window per chat, so an open chat shows before the network answers. Keeps the newest TX_MAX chats. */
     override fun transcriptCache(hostId: String, profile: String, sid: String): String? = prefs.getString(txKey(hostId, profile, sid), null)
     override fun setTranscriptCache(hostId: String, profile: String, sid: String, json: String) {
@@ -86,10 +72,9 @@ class SecureStore(ctx: Context) : Store {
         prefs.edit().putString("media_done_list", l.takeLast(500).joinToString("\n")).apply()
     }
     override fun unmarkMedia(key: String) { prefs.edit().putString("media_done_list", mediaList().filter { it != key }.joinToString("\n")).apply() }
-    /** Insertion order, oldest first (so the 500 cap drops the oldest). Reads the old unordered set once, until the first write. */
+    /** Insertion order, oldest first (so the 500 cap drops the oldest). */
     private fun mediaList(): List<String> =
-        prefs.getString("media_done_list", null)?.lines()?.filter { it.isNotEmpty() }
-            ?: prefs.getStringSet("media_done", emptySet())!!.toList()
+        prefs.getString("media_done_list", null)?.lines()?.filter { it.isNotEmpty() } ?: emptyList()
     /** Per-reply token/speed stats, kept per session (key = hash of the reply text) so history keeps showing them. */
     override fun replyStat(sid: String, text: String): List<Float?>? = runCatching {
         val a = org.json.JSONObject(prefs.getString("mstat_$sid", "{}")!!).optJSONArray(text.hashCode().toString()) ?: return null
@@ -110,14 +95,11 @@ class SecureStore(ctx: Context) : Store {
         while (o.length() > 300) o.remove(o.keys().next())
         if (changed) prefs.edit().putString("mstat_$sid", o.toString()).apply()
     }
-    /** User-chosen profile order (names); profiles not listed follow alphabetically. Shim over the active host. */
-    override var profileOrder: List<String>
-        get() = profileOrder(activeId())
-        set(v) = setProfileOrder(activeId(), v)
+    /** User-chosen profile order (names) per host; profiles not listed follow alphabetically. */
     override fun profileOrder(hostId: String): List<String> =
         prefs.getString("profileOrder.$hostId", "").orEmpty().lines().filter { it.isNotBlank() }
     override fun setProfileOrder(hostId: String, v: List<String>) =
-        putWithMirror(hostId, "profileOrder.$hostId", "profileOrder", v.joinToString("\n"))
+        prefs.edit().putString("profileOrder.$hostId", v.joinToString("\n")).apply()
     override var lang: String
         get() = prefs.getString("lang", "system")!!
         set(v) = prefs.edit().putString("lang", v).apply()
@@ -130,79 +112,20 @@ class SecureStore(ctx: Context) : Store {
     /** Pinned top-bar entries, newline-separated in pin order. */
     override fun pinnedTop(): List<String> = prefs.getString("pinnedTop", "")!!.lines().filter { it.isNotBlank() }
     override fun setPinnedTop(ids: List<String>) { prefs.edit().putString("pinnedTop", ids.distinct().joinToString("\n")).apply() }
-    /** Pinned sessions as "profile<TAB>session id" lines of the active host, in pin order. */
-    override fun pinnedSessionKeys(): List<String> = pinnedSessionKeys(activeId())
-    override fun setPinnedSessionKeys(keys: List<String>) = setPinnedSessionKeys(activeId(), keys)
-    override fun pinnedSessionKeys(hostId: String): List<String> =
-        pinnedSessions().filter { it.hostId == hostId }.map { it.profile + "\t" + it.id }
-    override fun setPinnedSessionKeys(hostId: String, keys: List<String>) {
-        val others = pinnedSessions().filter { it.hostId != hostId }
-        val mine = keys.mapNotNull { k -> k.split('\t', limit = 2).takeIf { it.size == 2 }?.let { SessionRef(hostId, it[0], it[1]) } }
-        setPinnedSessions(others + mine)
-    }
-    /** Stored as "hostId<TAB>profile<TAB>session id" lines (key pinnedSessH); the legacy key pinnedSess mirrors the first host. */
+    /** Stored as "hostId<TAB>profile<TAB>session id" lines (key pinnedSessH). */
     override fun pinnedSessions(): List<SessionRef> =
         prefs.getString("pinnedSessH", "").orEmpty().lines().filter { it.isNotBlank() }.mapNotNull { l ->
             l.split('\t', limit = 3).takeIf { it.size == 3 }?.let { SessionRef(it[0], it[1], it[2]) }
         }
     override fun setPinnedSessions(v: List<SessionRef>) {
-        val all = v.distinct()
-        val first = hostsList().firstOrNull()?.id.orEmpty()
-        prefs.edit()
-            .putString("pinnedSessH", all.joinToString("\n") { it.hostId + "\t" + it.profile + "\t" + it.id })
-            .putString("pinnedSess", all.filter { first.isNotEmpty() && it.hostId == first }.joinToString("\n") { it.profile + "\t" + it.id })
-            .apply()
+        prefs.edit().putString("pinnedSessH", v.distinct().joinToString("\n") { it.hostId + "\t" + it.profile + "\t" + it.id }).apply()
     }
-    /** Relay URL from the hotfix config. Not used for the server list or as a fallback; nothing reads it now. */
-    override var hotfixRelay: String?
-        get() = prefs.getString("hotfixRelay", null)
-        set(v) = prefs.edit().putString("hotfixRelay", v).apply()
-    /** Optional LAN address of the PC relay, tried when the main (Tailscale) URL doesn't answer. */
-    /** Shim over the active host's second address (never adds to the server list when unset). */
-    override var lanUrl: String
-        get() = activeHostOrNull()?.addresses?.getOrNull(1)?.url ?: ""
-        set(v) = setAddrAt(1, v)
-    /** Shim over the active host's address list (creates the first host when there is none). */
-    override var servers: List<String>
-        get() = activeHostOrNull()?.addresses?.map { it.url } ?: emptyList()
-        set(v) {
-            val urls = v.map { normalizeUrl(it) }.filter { it.isNotEmpty() }.distinct()
-            mutateActive(create = urls.isNotEmpty()) { h ->
-                h.copy(addresses = normalizeAddresses(urls.map { u -> Address(u, h.addresses.firstOrNull { it.url == u }?.note) }))
-            }
-        }
-    /** Names per server address of the active host, {address: name}; a blank name is not stored. */
-    override fun serverNotes(): Map<String, String> =
-        (activeHostOrNull()?.addresses ?: emptyList()).mapNotNull { a -> a.note?.let { a.url to it } }.toMap()
-    override fun setServerNotes(v: Map<String, String>) {
-        val m = v.entries.associate { normalizeUrl(it.key) to it.value }
-        mutateActive(create = m.isNotEmpty()) { h ->
-            h.copy(addresses = h.addresses.map { a -> a.copy(note = m[a.url]?.trim()?.takeIf { n -> n.isNotEmpty() }) })
-        }
-    }
-    /** The address of the active host that answered last (not persisted). */
-    override var activeRelay: String?
-        get() = activeAddress(activeId())
-        set(v) = setActiveAddress(activeId(), v)
-    override fun relayBase(): String = activeRelay ?: relayUrl
-    override var profile: String
-        get() = prefs.getString("profile", "default")!!
-        set(v) = prefs.edit().putString("profile", v).apply()
-
-    /** "provider|model" or "" = server default; stored per profile. */
-    override fun modelFor(profile: String): String = prefs.getString("model.$profile", "")!!
-    override fun setModelFor(profile: String, v: String) = prefs.edit().putString("model.$profile", v).apply()
-    /** Host-wide model, key "model.<host>": one value for every profile of the host; the profile argument is ignored.
-     *  A saved host key (even "" = server default) wins. Migration when absent: see [migratedValue]. */
-    override fun modelFor(hostId: String, profile: String): String =
-        prefs.getString("model.$hostId", null) ?: migratedValue("model", hostId, profile)?.also { setModelFor(hostId, profile, it) } ?: ""
-    override fun setModelFor(hostId: String, profile: String, v: String) = prefs.edit().putString("model.$hostId", v).apply()
-    /** Migration source for a host-wide value: the first non-blank per-profile value of [hostId] (sorted by key), else the legacy profile-only value. */
-    private fun migratedValue(kind: String, hostId: String, profile: String): String? {
-        for (k in prefs.all.keys.filter { it.startsWith("$kind.$hostId.") }.sorted())
-            prefs.getString(k, null)?.takeIf { it.isNotBlank() }?.let { return it }
-        return prefs.getString("$kind.$profile", null)?.takeIf { it.isNotBlank() }
-    }
+    /** Host-wide model, key "model.<host>" ("provider|model", "" = server default). */
+    override fun modelFor(hostId: String): String = prefs.getString("model.$hostId", "")!!
+    override fun setModelFor(hostId: String, v: String) = prefs.edit().putString("model.$hostId", v).apply()
+    /** Host-wide effort, key "effort.<host>"; blank = the global default. */
+    override fun effortFor(hostId: String): String = prefs.getString("effort.$hostId", "")!!.takeIf { it.isNotBlank() } ?: defaultEffort()
+    override fun setEffortFor(hostId: String, v: String) = prefs.edit().putString("effort.$hostId", v).apply()
     /** Files saved from the Inbox into a session: (name, content Uri). Kept so they show again when the chat reloads. */
     override fun sessionFiles(id: String): List<Triple<String, String, Long>> = runCatching {
         val a = org.json.JSONArray(prefs.getString("files.$id", "[]")!!)
@@ -217,61 +140,26 @@ class SecureStore(ctx: Context) : Store {
         out.put(org.json.JSONObject().put("name", name).put("uri", uri).put("ts", ts))
         prefs.edit().putString("files.$id", out.toString()).apply()
     }
-    /** Outbox entries already handled on this phone, per host, so a file is shown once. Legacy shims = active host. */
-    override fun inboxSeen(key: String): Boolean = inboxSeen(activeId(), key)
-    override fun markInboxSeen(key: String) = markInboxSeen(activeId(), key)
-    override fun inboxSeen(hostId: String, key: String): Boolean {
-        migrateInboxSeen()
-        return prefs.getStringSet(inboxSeenKey(hostId), emptySet())!!.contains(key)
-    }
+    /** Outbox entries already handled on this phone, per host, so a file is shown once. */
+    override fun inboxSeen(hostId: String, key: String): Boolean =
+        prefs.getStringSet(inboxSeenKey(hostId), emptySet())!!.contains(key)
     override fun markInboxSeen(hostId: String, key: String) {
-        migrateInboxSeen()
         val k = inboxSeenKey(hostId)
         val seen = prefs.getStringSet(k, emptySet())!!.toMutableSet()
         seen.add(key)
         while (seen.size > 300) seen.remove(seen.first())
         prefs.edit().putStringSet(k, seen).apply()
     }
-    private fun inboxSeenKey(hostId: String): String = if (hostId.isEmpty()) "inboxSeen" else "inboxSeen.$hostId"
-    /**
-     * The old global set moves to the first host once (entries written as "hostId|key" go to that host).
-     * Waits until a host exists. The global key stays as the rollback copy.
-     */
-    private fun migrateInboxSeen() {
-        if (prefs.getBoolean(INBOX_MIGRATED_KEY, false)) return
-        val hosts = hostsList()
-        val first = hosts.firstOrNull()?.id ?: return
-        val perHost = HashMap<String, MutableSet<String>>()
-        for (k in prefs.getStringSet("inboxSeen", emptySet())!!) {
-            val prefix = k.substringBefore('|', "")
-            if (prefix.isNotEmpty() && hosts.any { it.id == prefix }) perHost.getOrPut(prefix) { mutableSetOf() }.add(k.substringAfter('|'))
-            else perHost.getOrPut(first) { mutableSetOf() }.add(k)
-        }
-        val e = prefs.edit()
-        for ((hid, set) in perHost) e.putStringSet(inboxSeenKey(hid), set)
-        e.putBoolean(INBOX_MIGRATED_KEY, true).commit()
-    }
+    private fun inboxSeenKey(hostId: String): String = "inboxSeen.$hostId"
     override fun sessionModel(id: String): String? = prefs.getString("smodel.$id", null)
     override fun setSessionModel(id: String, v: String) = prefs.edit().putString("smodel.$id", v).apply()
     override fun sessionEffort(id: String): String? = prefs.getString("seffort.$id", null)
     override fun setSessionEffort(id: String, v: String) = prefs.edit().putString("seffort.$id", v).apply()
-    /** A blank per-profile effort means "not chosen": such a profile follows the global default effort. */
-    override fun effortFor(profile: String): String = prefs.getString("effort.$profile", "").takeIf { !it.isNullOrBlank() } ?: defaultEffort()
     override fun defaultEffort(): String = prefs.getString("effortDefault", "")!!.takeIf { it in EFFORTS } ?: ""
     override fun setDefaultEffort(v: String) = prefs.edit().putString("effortDefault", v).apply()
-    override fun setEffortFor(profile: String, v: String) = prefs.edit().putString("effort.$profile", v).apply()
-    /** Host-wide effort, key "effort.<host>": one value for every profile; the profile argument is ignored. A blank host key = the global default. */
-    override fun effortFor(hostId: String, profile: String): String {
-        if (prefs.contains("effort.$hostId")) return prefs.getString("effort.$hostId", "")!!.takeIf { it.isNotBlank() } ?: defaultEffort()
-        return migratedValue("effort", hostId, profile)?.also { setEffortFor(hostId, profile, it) } ?: defaultEffort()
-    }
-    override fun setEffortFor(hostId: String, profile: String, v: String) = prefs.edit().putString("effort.$hostId", v).apply()
 
-    /** Shim over the active host's API key (creates the first host when there is none). */
-    override var apiKey: String?
-        get() = activeHostOrNull()?.apiKey?.takeIf { it.isNotEmpty() }
-        set(v) = mutateActive(create = !v.isNullOrBlank()) { h -> h.copy(apiKey = v?.trim() ?: "") }
-    override val hasKey get() = activeHostOrNull()?.apiKey?.isNotEmpty() == true
+    /** True when at least one host has an API key (a paired device). */
+    override val paired get() = hostsList().any { it.apiKey.isNotEmpty() }
     /** Reply notifications with an inline Reply box (default on); off = the plain "replied" alert. */
     override fun replyNotifyOn(): Boolean = prefs.getBoolean("replyNotify", true)
     override fun setReplyNotifyOn(on: Boolean) { prefs.edit().putBoolean("replyNotify", on).apply() }
@@ -308,7 +196,7 @@ class SecureStore(ctx: Context) : Store {
         for (k in prefs.all.keys) {
             if (k.startsWith("snap_${hostId}_") || k.startsWith("ctx_${hostId}_") || k.startsWith("tx_${hostId}_") ||
                 k == "profileOrder.$hostId" || k == "profileCache.$hostId" || k == inboxSeenKey(hostId) ||
-                k == "model.$hostId" || k == "effort.$hostId" || k.startsWith("model.${hostId}.") || k.startsWith("effort.${hostId}.")) e.remove(k)
+                k == "model.$hostId" || k == "effort.$hostId") e.remove(k)
         }
         e.apply()
         setActiveAddress(hostId, null)
@@ -319,8 +207,6 @@ class SecureStore(ctx: Context) : Store {
     private var hostCache: List<Host>? = null
     /** Transient: the address of each host that answered last. Key = host id ("" when there is no host). */
     private val activeAddrs = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-    init { migrateHosts() }
 
     private fun readHosts(): List<Host>? {
         hostCache?.let { return it }
@@ -334,116 +220,12 @@ class SecureStore(ctx: Context) : Store {
         val l = hostsList()
         return l.firstOrNull { it.id == prefs.getString(ACTIVE_KEY, null) } ?: l.firstOrNull()
     }
-    /** Id used for per-profile caches and transient state; "" when there is no host yet. */
-    private fun activeId(): String = activeHostOrNull()?.id ?: ""
-    private fun isFirstHost(hostId: String): Boolean = hostId.isNotEmpty() && hostsList().firstOrNull()?.id == hostId
-
     private fun saveHosts(list: List<Host>) {
         val e = prefs.edit()
         if (readHosts() == null) prefs.getString(HOSTS_KEY, null)?.let { e.putString("hostsKeptAside." + System.currentTimeMillis(), it) }
         e.putString(HOSTS_KEY, encrypt(Host.listToJson(list)))
-        mirrorLegacy(e, list)
         e.commit()
         hostCache = list
-    }
-
-    /** Applies [f] to the active host; with [create] and no host yet, makes one first. */
-    private fun mutateActive(create: Boolean, f: (Host) -> Host) {
-        val cur = activeHostOrNull() ?: run {
-            if (!create) return
-            Host(newHostId(), "", "", emptyList()).also { prefs.edit().putString(ACTIVE_KEY, it.id).apply() }
-        }
-        val l = hostsList().toMutableList()
-        val i = l.indexOfFirst { it.id == cur.id }
-        if (i < 0) l.add(f(cur)) else l[i] = f(cur)
-        saveHosts(l)
-    }
-
-    private fun setAddrAt(idx: Int, url: String) =
-        mutateActive(create = normalizeUrl(url).isNotEmpty()) { h -> h.copy(addresses = withAddr(h.addresses, idx, url)) }
-
-    private fun withAddr(list: List<Address>, idx: Int, url: String): List<Address> {
-        val u = normalizeUrl(url)
-        val out = list.toMutableList()
-        val old = out.getOrNull(idx)
-        when {
-            u.isEmpty() -> if (old != null) out.removeAt(idx)
-            old != null -> out[idx] = Address(u, old.note)
-            else -> out.add(Address(u))
-        }
-        return normalizeAddresses(out)
-    }
-
-    /** Writes a per-host key; for the first host also the legacy key, so one release can roll back. */
-    private fun putWithMirror(hostId: String, key: String, legacy: String, value: String?) {
-        val e = prefs.edit()
-        if (value == null) e.remove(key) else e.putString(key, value)
-        if (isFirstHost(hostId)) { if (value == null) e.remove(legacy) else e.putString(legacy, value) }
-        e.apply()
-    }
-
-    /** Legacy keys (servers, relayUrl, lanUrl, serverNotes, apiKeyEnc) follow the first host. */
-    private fun mirrorLegacy(e: SharedPreferences.Editor, list: List<Host>) {
-        val f = list.firstOrNull()
-        val urls = f?.addresses?.map { it.url } ?: emptyList()
-        e.putString("servers", urls.joinToString("\n"))
-            .putString("relayUrl", urls.getOrNull(0) ?: "")
-            .putString("lanUrl", urls.getOrNull(1) ?: "")
-        val notes = JSONObject()
-        f?.addresses?.forEach { a -> a.note?.let { notes.put(a.url, it) } }
-        e.putString("serverNotes", notes.toString())
-        if (f == null || f.apiKey.isEmpty()) e.remove("apiKeyEnc") else e.putString("apiKeyEnc", encrypt(f.apiKey))
-    }
-
-    private fun legacyServers(): List<String> {
-        val s = prefs.getString("servers", null)
-        val raw = s?.split("\n") ?: listOf(prefs.getString("relayUrl", "") ?: "", prefs.getString("lanUrl", "") ?: "")
-        return normalizeAddresses(raw.map { Address(it) }).map { it.url }
-    }
-
-    private fun legacyNotes(): Map<String, String> = runCatching {
-        val o = JSONObject(prefs.getString("serverNotes", "{}") ?: "{}")
-        o.keys().asSequence().associate { normalizeUrl(it) to o.optString(it) }.filterValues { it.isNotBlank() }
-    }.getOrDefault(emptyMap())
-
-    /**
-     * One-time move of the legacy keys into one host. Idempotent: the flag is set in the same commit as the new data.
-     * Legacy keys stay in place as the rollback copy. An unreadable hosts blob is kept under hostsKeptAside.* (never dropped).
-     */
-    private fun migrateHosts() {
-        if (prefs.getBoolean(MIGRATED_KEY, false)) return
-        runCatching {
-            val e = prefs.edit()
-            val hadBlob = prefs.contains(HOSTS_KEY)
-            if (hadBlob && readHosts() != null) {
-                prefs.edit().putBoolean(MIGRATED_KEY, true).commit()
-                return@runCatching
-            }
-            if (hadBlob) {
-                prefs.getString(HOSTS_KEY, null)?.let { e.putString("hostsKeptAside." + System.currentTimeMillis(), it) }
-                e.remove(HOSTS_KEY)
-            }
-            val urls = legacyServers()
-            val key = prefs.getString("apiKeyEnc", null)?.let { runCatching { decrypt(it) }.getOrNull() } ?: ""
-            if (urls.isNotEmpty() || key.isNotEmpty() || prefs.contains("apiKeyEnc")) {
-                val notes = legacyNotes()
-                val h = Host(newHostId(), "", key, normalizeAddresses(urls.map { Address(it, notes[it]) }))
-                val list = listOf(h)
-                e.putString(HOSTS_KEY, encrypt(Host.listToJson(list))).putString(ACTIVE_KEY, h.id)
-                mirrorLegacy(e, list)
-                for (k in prefs.all.keys) {
-                    val v = prefs.all[k] as? String ?: continue
-                    if (k.startsWith("snap_")) e.putString("snap_${h.id}_" + k.removePrefix("snap_"), v)
-                    if (k.startsWith("ctx_")) e.putString("ctx_${h.id}_" + k.removePrefix("ctx_"), v)
-                }
-                e.putString("profileOrder.${h.id}", prefs.getString("profileOrder", "") ?: "")
-                e.putString("profileCache.${h.id}", prefs.getString("profileCache", "") ?: "")
-                val pins = (prefs.getString("pinnedSess", "") ?: "").lines().filter { it.isNotBlank() }
-                e.putString("pinnedSessH", pins.joinToString("\n") { h.id + "\t" + it })
-            }
-            e.putBoolean(MIGRATED_KEY, true).commit()
-        }
-        hostCache = null
     }
 
     private fun key(): SecretKey {
@@ -472,8 +254,6 @@ class SecureStore(ctx: Context) : Store {
         const val ALIAS = "hermes_api_key"
         const val HOSTS_KEY = "hostsEnc"
         const val ACTIVE_KEY = "activeHostId"
-        const val MIGRATED_KEY = "hostsMigrated"
-        const val INBOX_MIGRATED_KEY = "inboxSeenMigrated"
         val EFFORTS = Store.EFFORTS
         /** Fallback until the PC's profile list has been fetched once. */
         val PROFILES = listOf("default")

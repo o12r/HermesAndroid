@@ -115,7 +115,7 @@ fun HostCard(vm: ChatViewModel, host: Host, onDlg: (HostDlg) -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text(vm.c.conn.registry.displayName(host), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(stringResource(statusLabel(status)) + (if (active) " · " + stringResource(R.string.host_active) else ""),
+                    Text((if (host.revoked) stringResource(R.string.host_revoked) else stringResource(statusLabel(status))) + (if (active) " · " + stringResource(R.string.host_active) else ""),
                         style = MaterialTheme.typography.labelSmall, color = cs.outline)
                 }
                 IconButton(onClick = { onDlg(HostDlg.Rename(hid)) }, modifier = Modifier.size(36.dp)) {

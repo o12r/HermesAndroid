@@ -28,7 +28,7 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:launchMode="singleTask">
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
-            <!-- hermes://pair?url=...&lan=...&key=... from the PC installer (QR code or adb) -->
+            <!-- hermes://pair?v=2&code=...&host=...&addr=... from the PC tray's pairing QR code (or adb) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

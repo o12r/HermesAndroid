@@ -11,12 +11,17 @@ data class Address(val url: String, val note: String? = null)
  * A physical PC running the relay. It owns one API key shared by all its addresses and an ordered
  * list of addresses (fallbacks: the first reachable one is used). [name] blank = derive from the relay.
  */
-data class Host(val id: String, val name: String, val apiKey: String, val addresses: List<Address>) {
+data class Host(val id: String, val name: String, val apiKey: String, val addresses: List<Address>,
+    /** The PC's stable id from a protocol-2 pair link; blank when unknown. Used to merge a re-paired PC. */
+    val pcHostId: String = "",
+    /** The PC refused this host's device token: the host must pair again. */
+    val revoked: Boolean = false,
+) {
 
     fun toJson(): JSONObject {
         val arr = JSONArray()
         addresses.forEach { arr.put(JSONObject().put("url", it.url).put("note", it.note.orEmpty())) }
-        return JSONObject().put("id", id).put("name", name).put("apiKey", apiKey).put("addresses", arr)
+        return JSONObject().put("id", id).put("name", name).put("apiKey", apiKey).put("addresses", arr).put("pcHostId", pcHostId).put("revoked", revoked)
     }
 
     companion object {
@@ -46,7 +51,7 @@ data class Host(val id: String, val name: String, val apiKey: String, val addres
                 val a = arr.optJSONObject(i) ?: continue
                 addrs.add(Address(a.optString("url"), a.optString("note")))
             }
-            return Host(id, o.optString("name").trim(), o.optString("apiKey").trim(), normalizeAddresses(addrs))
+            return Host(id, o.optString("name").trim(), o.optString("apiKey").trim(), normalizeAddresses(addrs), o.optString("pcHostId").trim(), o.optBoolean("revoked"))
         }
     }
 }

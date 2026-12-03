@@ -86,28 +86,26 @@ fun <T> ChoiceRow(options: List<Pair<T, String>>, selected: T, onPick: (T) -> Un
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
-    var key by remember { mutableStateOf("") }
-    val servers = remember { androidx.compose.runtime.mutableStateListOf<String>().apply { addAll(vm.c.store.servers) } }
-    // Grouped cards; each opens its own page. Without a key, go straight to Connection.
-    var sub by remember { mutableStateOf(if (vm.c.store.hasKey) "" else "conn") }
+    // Grouped cards; each opens its own page. Until a device is paired, go straight to Connection.
+    var sub by remember { mutableStateOf(if (vm.c.store.paired) "" else "conn") }
     LaunchedEffect(vm.c.settingsTarget) { vm.c.settingsTarget?.let { sub = it; vm.c.settingsTarget = null } }
-    BackHandler(sub != "" && vm.c.store.hasKey) { sub = "" }
+    BackHandler(sub != "" && vm.c.store.paired) { sub = "" }
     val titles = settingsGroupTitles
     Column(Modifier.fillMaxSize()) {
         HermesTopBar(vm, title = { Text(stringResource(titles[sub] ?: R.string.settings), maxLines = 1, style = MaterialTheme.typography.titleMedium) },
-            nav = if (vm.c.store.hasKey) ({ IconButton(onClick = { if (sub != "") sub = "" else vm.c.leavePage() }, modifier = Modifier.size(40.dp)) {
+            nav = if (vm.c.store.paired) ({ IconButton(onClick = { if (sub != "") sub = "" else vm.c.leavePage() }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } }) else null,
             onRefresh = { vm.c.conn.scanProfiles(); vm.c.proj.loadMeta() })
-        if (vm.c.store.hasKey) ChatTabs(vm, onList = true)
+        if (vm.c.store.paired) ChatTabs(vm, onList = true)
         Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
           when (sub) {
             "" -> {
                 @Composable fun Group(id: String, icon: androidx.compose.ui.graphics.vector.ImageVector, summary: String, badge: Boolean = false) =
                     SettingsGroupCard(vm, id, titles[id]!!, icon, summary, badge) { if (id == "screens") vm.c.openPage("pc") else if (id == "assets") vm.c.openPage("assets") else sub = id }
-                Group("conn", Icons.Default.Link, (vm.c.store.activeRelay ?: vm.c.store.relayUrl))
+                Group("conn", Icons.Default.Link, vm.c.conn.registry.let { r -> r.hosts().joinToString(" · ") { r.displayName(it) } })
                 Group("push", Icons.Default.Notifications, if (vm.c.store.pushEnabled) stringResource(R.string.pushui_on) else stringResource(R.string.pushui_off))
                 Group("look", Icons.Default.Palette, stringResource(R.string.appearance_summary))
-                LaunchedEffect(Unit) { if (vm.c.store.hasKey) { vm.c.proj.loadCtxSettings(); vm.c.proj.loadModelSettings() } }
+                LaunchedEffect(Unit) { if (vm.c.store.paired) { vm.c.proj.loadCtxSettings(); vm.c.proj.loadModelSettings() } }
                 Group("chat", Icons.Default.DataUsage, vm.c.proj.ctxSettings?.let { c -> listOfNotNull(c.optString("compression_model").takeIf { it.isNotBlank() && it != "null" },
                     c.opt("context_length")?.takeIf { it != JSONObject.NULL }?.toString()).joinToString(" · ") } ?: stringResource(R.string.ctx_all_profiles))
                 Group("model", Icons.Default.Memory, vm.c.proj.modelSettings?.optJSONObject("main")?.opt("model")?.takeIf { it != JSONObject.NULL }?.toString()?.takeIf { it.isNotBlank() } ?: stringResource(R.string.server_default))
@@ -137,13 +135,6 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
             val act = LocalContext.current as? MainActivity
             Button(onClick = { act?.scanPairCode() }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.scan_pair)) }
             ServerList(vm)
-            vm.c.store.activeRelay?.let { Text(stringResource(R.string.using_relay, it), style = MaterialTheme.typography.labelSmall) }
-            OutlinedTextField(key, { key = it }, label = { Text(stringResource(R.string.api_key)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                visualTransformation = PasswordVisualTransformation(),
-                supportingText = { Text(stringResource(if (vm.c.store.hasKey) R.string.key_saved else R.string.key_new)) })
-            Button(onClick = { vm.c.conn.saveSettings(servers.toList(), key); key = "" }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.save_test)) }
-            OutlinedButton(onClick = { vm.c.conn.testConnections(servers.toList()) }, enabled = !vm.c.conn.probing, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.test_paths)) }
-            if (vm.c.conn.probing) LinearProgressIndicator(Modifier.fillMaxWidth())
             vm.c.status?.let { Text(it) }
 
             }

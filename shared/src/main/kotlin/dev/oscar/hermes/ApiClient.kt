@@ -84,7 +84,11 @@ class ApiException(msg: String, val unreachable: Boolean = false) : IOException(
  * HTTP side of the phone relay: forwards /api/... to the gateway's native (desktop) HTTP API.
  * Every request carries `profile`; the relay mints a single-use gateway ticket per request.
  */
-class ApiClient(relayUrl: String, private val profile: String, private val key: String) {
+class ApiClient(
+    relayUrl: String, private val profile: String, private val key: String,
+    /** Called when the relay answers 401 (the key or device token was refused). */
+    private val onRefused: (() -> Unit)? = null,
+) {
     private val http = SharedHttp.client
     /** Health probes: 8 s total, so a dead relay can't hold the connection UI for the 60 s default. */
     private val probe: OkHttpClient by lazy { http.newBuilder().callTimeout(8, TimeUnit.SECONDS).build() }
@@ -106,6 +110,7 @@ class ApiClient(relayUrl: String, private val profile: String, private val key: 
         try {
             client.newCall(r).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
+                if (resp.code == 401) onRefused?.invoke()
                 if (!resp.isSuccessful) throw ApiException(errorText(resp.code, body))
                 if (body.isBlank()) JSONObject() else JSONObject(body)
             }

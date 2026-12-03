@@ -25,7 +25,6 @@
     <string name="tasks_chip">后台任务</string>
     <string name="attach">附件</string>
     <string name="image">图片</string>
-    <string name="text_file">文本文件</string>
     <string name="message_hint">给 Hermes 发消息…</string>
     <string name="stop">停止</string>
     <string name="send">发送</string>
@@ -35,8 +34,6 @@
     <string name="thinking">思考：%1$s</string>
     <string name="default_">默认</string>
     <string name="model_default">默认：%1$s</string>
-    <string name="server_url">服务器地址（PC 中继）</string>
-    <string name="server_url_help">PC 中继（hermes-phone-relay.py），例如 %1$s</string>
     <string name="api_key">API 密钥</string>
     <string name="allow_lan">允许在局域网使用明文 HTTP</string>
     <string name="allow_lan_help">连接局域网 / USB 网络共享 / 虚拟机地址（10.x、172.16-31.x、192.168.x）时需要。Tailscale 不需要。</string>
@@ -47,12 +44,10 @@
     <string name="key_saved">已保存密钥（由 Android Keystore 加密）。留空则保持不变。</string>
     <string name="key_new">将由 Android Keystore 加密保存。</string>
     <string name="profile">配置档</string>
-    <string name="test_paths">测试所有路径</string>
     <string name="unreachable">不可达</string>
     <string name="in_use">使用中</string>
     <string name="path_lan">局域网 / 有线</string>
     <string name="path_other">其它</string>
-    <string name="save_test">保存并测试连接</string>
     <string name="appearance">外观</string>
     <string name="theme_system">跟随系统</string>
     <string name="theme_light">浅色</string>
@@ -120,9 +115,6 @@
     <string name="cmd_sessions">返回会话列表</string>
     <string name="cmd_delete">删除此对话（/delete confirm）</string>
     <string name="cmd_help">列出命令</string>
-    <string name="lan_url">局域网地址（可选）</string>
-    <string name="lan_url_help">Tailscale 地址无响应时使用，例如在家用 Wi-Fi 下未开 Tailscale。</string>
-    <string name="using_relay">已通过 %1$s 连接</string>
     <string name="copy">复制</string>
     <string name="copied">已复制</string>
     <string name="edit">编辑</string>
@@ -204,6 +196,12 @@
     <string name="steps_output">输出</string>
     <string name="steps_collapse">收起</string>
     <string name="paired">已与电脑配对</string>
+    <string name="pair_err_link">这不是配对链接。请重新扫描电脑上的配对码。</string>
+    <string name="pair_err_code">配对码已过期或已使用。请在电脑上显示新的配对码。</string>
+    <string name="pair_err_rate">失败次数过多。请等待 10 分钟后再试。</string>
+    <string name="pair_err_unreachable">无法连接电脑。请确认电脑已开机，且与手机在同一网络或 Tailscale 中。</string>
+    <string name="pair_err_other">配对失败。请用新的配对码重试。</string>
+    <string name="host_revoked">已撤销，请重新配对</string>
     <string name="host_pair_auto_merged">该电脑已配对，新地址已加入其中。</string>
     <string name="n_update_ready">更新已下载</string>
     <string name="n_update_ready_text">点击安装</string>
@@ -225,14 +223,10 @@
     <string name="vdisplay">PC Agent 虚拟屏</string>
     <string name="vd_unavailable">不可用（请更新 PC 中继）</string>
     <string name="vd_no_driver">未安装虚拟屏驱动——请在 Hermes relay 托盘菜单中安装</string>
-    <string name="vd_agent_chat">Agent 屏幕（此会话：%1$s）</string>
     <string name="queue">排队：本轮结束后发送</string>
     <string name="queued">已排队：%1$s</string>
     <string name="unqueue">移出队列</string>
-    <string name="vd_hint">Agent 需要界面时会自己打开虚拟屏（在右侧），不抢焦点；用完自己关闭，手机和 PC 都退出该会话时也会关闭。</string>
     <string name="vd_close">关闭</string>
-    <string name="vd_none">未开启</string>
-    <string name="vd_screen_off_hint">主屏息屏，你的窗口挪到单独的虚拟屏。在 PC 上按任意键或动鼠标即恢复。</string>
     <string name="vd_screen_off_need_driver">需要第二块虚拟屏：请在 Hermes relay 托盘菜单中重新安装驱动。</string>
     <string name="elevate_title">PC 提权请求</string>
     <string name="elevate_body">Agent 想在你的电脑上以管理员身份运行此程序：</string>
@@ -257,7 +251,6 @@
     <string name="ctx_target">压缩目标（0–1）</string>
     <string name="ctx_keep_last">保留最近对话条数</string>
     <string name="ctx_all_profiles">所有档案共用一套。保存到 PC，PC 确认后才在这里显示。</string>
-    <string name="vd_wake_all">点亮所有屏幕</string>
     <string name="vd_screen_off_this">断开此屏（窗口移到虚拟屏）</string>
     <string name="vd_virt_off">关闭屏幕（虚拟屏）</string>
     <string name="vd_virt_off_hint">一次关闭所有物理屏幕：窗口移到虚拟屏，物理屏幕断开。再次打开后窗口恢复。下方每个屏幕的按钮只作用于该屏幕。</string>
@@ -278,7 +271,6 @@
     <string name="model_main">主模型</string>
     <string name="model_delegation">子代理（delegation）模型</string>
     <string name="model_auxiliary">辅助（auxiliary）模型</string>
-    <string name="models_all_profiles">所有档案共用一套。保存到 PC，PC 确认后才在这里显示。</string>
     <string name="projects_count">%1$d 个项目</string>
     <string name="reorder_profiles">调整档案顺序</string>
     <string name="reorder_done">完成</string>
@@ -382,8 +374,6 @@
     <string name="admin_plugin_tab">标签页 %1$s</string>
     <string name="admin_version">版本 %1$s</string>
     <string name="admin_used_n">使用 %1$d 次</string>
-    <string name="admin_profile_line">配置：%1$s</string>
-    <string name="admin_profile_current">当前</string>
     <string name="admin_profile_all">全部配置</string>
     <string name="admin_loading_all">正在加载全部配置…</string>
     <string name="admin_skipped">已跳过（加载失败）：%1$s</string>
@@ -431,14 +421,7 @@
     <string name="paste_keep">保留为文本</string>
     <string name="admin_all_profiles">全部配置</string>
     <string name="vd_dim">息屏（仅断电）</string>
-    <string name="vd_undim">恢复显示</string>
     <string name="vd_dim_hint">只切断显示器电源，不改窗口和显示设置；任务不需要 GUI 时很适合。PC 上任意键鼠操作都会唤醒。实验性。</string>
-    <string name="pc_keys_title">电脑按键组合</string>
-    <string name="pc_keys_hint">点按钮即在电脑上按下该组合键，长按按钮删除。支持 ctrl/alt/shift/win 加一个键（a-z、0-9、f1-f24、方向键、媒体键）。Fn 键在固件层，无法模拟。用 G-Helper 控制风扇/性能模式：先在 G-Helper 的键盘快捷键设置里把模式切换绑定到某个组合（如 ctrl+shift+f10），再在这里保存同样的组合。</string>
-    <string name="pc_keys_placeholder">ctrl+alt+f10</string>
-    <string name="pc_keys_add">保存</string>
-    <string name="pc_keys_send">发送</string>
-    <string name="vd_power_title">显示器电源</string>
     <string name="pc_info">说明</string>
     <string name="file_save_downloads">保存到“下载”</string>
     <string name="default_effort">默认思考强度</string>
@@ -453,13 +436,9 @@
     <string name="deleg_bad_number">子代理字段只能填写数字。</string>
     <string name="deleg_info_open">更多说明</string>
     <string name="deleg_info_close">知道了</string>
-    <string name="servers_title">服务器</string>
-    <string name="servers_add">添加服务器</string>
-    <string name="servers_hint">应用会同时测试所有地址并使用最快的；速度相差 40 ms 以内时，列表中靠上的优先。长按一行并拖动可调整顺序。圆点：绿色=可连接，红色=不可达，灰色=未测试。扫描发现的地址只会列出，点击添加并确认后才会加入。地址需带端口，例如 http://192.168.1.20:8643。</string>
     <string name="effort_short">思考强度</string>
     <string name="advdeleg_title">子代理高级路由</string>
     <string name="advdeleg_info">设置此配置文件的子代理在哪里运行。默认：使用常规委派模型。模型路由：子代理可以使用你在此定义的命名模型路由；未指定时使用默认路由。配置文件路由：子代理把任务交给你勾选的其他配置文件，每个描述告诉模型何时使用该配置文件。仅对新会话生效，正在运行的会话保持原有路由。</string>
-    <string name="advdeleg_profile">配置文件</string>
     <string name="advdeleg_mode">路由方式</string>
     <string name="advdeleg_mode_default">默认</string>
     <string name="advdeleg_mode_model">模型路由</string>
@@ -628,9 +607,7 @@
     <string name="srv_note_help">留空则删除名称。</string>
     <string name="srv_save">保存</string>
     <string name="srv_pair_title">与这台电脑配对？</string>
-    <string name="srv_pair_text">本手机已有另一台电脑或另一个密钥。新地址：%1$s</string>
-    <string name="srv_pair_add">添加为新服务器</string>
-    <string name="srv_pair_replace">替换（只使用这台电脑）</string>
+    <string name="srv_pair_text">本手机已有另一台电脑或另一个密钥。新电脑：%1$s</string>
     <string name="host_title">主机</string>
     <string name="host_hint">主机即一台电脑（它的中继）。每台主机一个密钥和一个或多个地址；使用第一个可达的地址。同一台电脑的地址（Wi-Fi、Tailscale）放在同一主机下。</string>
     <string name="host_online">在线</string>

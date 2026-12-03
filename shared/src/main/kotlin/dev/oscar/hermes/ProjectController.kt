@@ -42,7 +42,8 @@ class ProjectController(val hub: ChatController) {
         ApiClient.allowLanHttp = store.allowLan
         // The cached snapshot is read and parsed on IO; the lists are set on the main thread when it is ready.
         scope.launch(Dispatchers.IO) {
-            val snap = loadSnap(hub.lastProfile()) ?: return@launch
+            val h = hub.activeHostId()
+            val snap = loadSnap(hub.defaultProfileOf(h), h) ?: return@launch
             withContext(hub.main) { hub.conn.sessions = snap.first; projects = snap.second; activeProject = snap.third }
         }
     }
@@ -57,7 +58,7 @@ class ProjectController(val hub: ChatController) {
     var serverCommands by mutableStateOf<List<Pair<String, String>>>(emptyList())
     suspend fun loadCatalog(chat: Chat = hub.cur) {
         runCatching {
-            val g = hub.conn.gatewayFor(hub.conn.hostOfChat(chat), chat.profile); val sid = chat.liveId
+            val g = hub.conn.gatewayFor(chat.hostId, chat.profile); val sid = chat.liveId
             val r = g.call("commands.catalog", if (sid != null) JSONObject().put("session_id", sid) else JSONObject())
             val pairs = r.optJSONArray("pairs") ?: JSONArray()
             val desc = (0 until pairs.length()).mapNotNull { i -> pairs.optJSONArray(i)?.let { it.optString(0) to it.optString(1) } }.toMap()
@@ -69,7 +70,7 @@ class ProjectController(val hub: ChatController) {
     }
 
     // ---------- meta ----------
-    fun loadMeta(hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun loadMeta(hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         // The reads run in parallel; a model.options failure is shown, not swallowed.
         val opts = async {
             try { ApiClient.parseModelOptions(hub.conn.gatewayFor(hostId, prof).call("model.options", JSONObject())) }
@@ -93,7 +94,7 @@ class ProjectController(val hub: ChatController) {
      */
     fun chooseModel(key: String) {
         val c = hub.cur
-        store.setModelFor(c.hostId.ifEmpty { hub.activeHostId() }, "", key)     // host-wide: no profile
+        store.setModelFor(c.hostId, key)     // host-wide: no profile
         if (c.id == null || c.createdHere && c.serverModel == null) { hub.model = key; return }
         val m = key.substringAfter('|', "").ifBlank { null }
         val pr = key.substringBefore('|', "").ifBlank { null }
@@ -103,7 +104,7 @@ class ProjectController(val hub: ChatController) {
     }
     fun chooseEffort(e: String) {
         val c = hub.cur
-        store.setEffortFor(c.hostId.ifEmpty { hub.activeHostId() }, "", e)     // host-wide: no profile
+        store.setEffortFor(c.hostId, e)     // host-wide: no profile
         if (c.id == null || c.createdHere && c.serverModel == null) { hub.effort = e; return }
         switchOnPc(c, "reasoning", JSONObject().put("effort", e.ifBlank { JSONObject.NULL }))
     }
@@ -125,7 +126,7 @@ class ProjectController(val hub: ChatController) {
     fun switchOnPc(c: Chat, op: String, payload: JSONObject) = scope.launch {
         switching = true
         try {
-            val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); val sid = hub.conn.ensureLive(g, c)
+            val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
             // mutate() runs on c's own gateway, revision and generation, so the switch lands on c whichever chat is open.
             val r = hub.msg.mutate(op, payload, c)
             if (r.optString("status") == "confirmation_required" || r.optBoolean("confirm_required")) {
@@ -140,7 +141,7 @@ class ProjectController(val hub: ChatController) {
             }
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { hub.error = s(Str.switch_failed) + ": " + (e.message ?: e.javaClass.simpleName)
-            runCatching { syncFromPc(hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile), c, c.liveId ?: return@runCatching) }
+            runCatching { syncFromPc(hub.conn.gatewayFor(c.hostId, c.profile), c, c.liveId ?: return@runCatching) }
         } finally { switching = false }
     }
 
@@ -153,7 +154,7 @@ class ProjectController(val hub: ChatController) {
         hub.conn.adoptServerModel(c, info)
     }
 
-    suspend fun loadProjects(hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) {
+    suspend fun loadProjects(hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) {
         val (list, active) = fetchProjects(hub.conn.gatewayFor(hostId, prof), activeProject to projects.filter { it.archived }.map { it.id }.toSet())
         activeProject = active; projects = list
     }
@@ -167,26 +168,26 @@ class ProjectController(val hub: ChatController) {
 
     fun toggleProfileExpanded(p: String, hostId: String = hub.activeHostId()) {
         hub.toggleProfile(hostId, p)
-        val own = hostId == hub.activeHostId() && p == hub.lastProfile()
+        val own = hostId == hub.activeHostId() && p == hub.defaultProfileOf(hostId)
         if ((hostId + "|" + p) in expandedProfiles && !own) { cachedFor(hostId, p)?.let { otherData = otherData + ((hostId + "|" + p) to it) }; loadOther(hostId, p) }
     }
 
     fun cachedFor(p: String): Triple<List<Session>, List<Project>, String?>? = cachedFor(hub.activeHostId(), p)
     fun cachedFor(hostId: String, p: String): Triple<List<Session>, List<Project>, String?>? = otherData[hostId + "|" + p] ?: loadSnap(p, hostId)
 
-    /** Caches a profile's sessions and projects; [hostId] null = the active host (legacy). */
-    fun saveSnap(p: String, ss: List<Session>, pr: List<Project>, act: String?, hostId: String? = null) = runCatching {
+    /** Caches a profile's sessions and projects; [hostId] is the host it belongs to. */
+    fun saveSnap(p: String, ss: List<Session>, pr: List<Project>, act: String?, hostId: String) = runCatching {
         val o = JSONObject().put("active", act ?: "")
         o.put("sessions", JSONArray().also { a -> ss.forEach { s -> a.put(JSONObject().put("id", s.id).put("title", s.title ?: JSONObject.NULL)
             .put("preview", s.preview ?: JSONObject.NULL).put("la", s.lastActive ?: JSONObject.NULL).put("n", s.count).put("src", s.source ?: JSONObject.NULL)) } })
         o.put("projects", JSONArray().also { a -> pr.forEach { x -> a.put(JSONObject().put("id", x.id).put("name", x.name).put("path", x.path ?: JSONObject.NULL)
             .put("home", x.isHome).put("auto", x.isAuto).put("arch", x.archived).put("ids", JSONArray(x.sessionIds)).put("cwd", x.homeCwd ?: JSONObject.NULL)) } })
-        if (hostId == null) store.setSnap(p, o.toString()) else store.setSnap(hostId, p, o.toString())
+        store.setSnap(hostId, p, o.toString())
     }
 
     /** Cached sessions/projects/active of a profile. Memoised by the stored text (saveSnap rewrites it, which invalidates the entry). */
-    fun loadSnap(p: String, hostId: String? = null): Triple<List<Session>, List<Project>, String?>? {
-        val raw = (if (hostId == null) store.snap(p) else store.snap(hostId, p)) ?: return null
+    fun loadSnap(p: String, hostId: String): Triple<List<Session>, List<Project>, String?>? {
+        val raw = store.snap(hostId, p) ?: return null
         val key = "$hostId|$p"
         synchronized(snapMemo) { snapMemo[key]?.let { (text, parsed) -> if (text == raw) return parsed } }
         val t0 = System.nanoTime()
@@ -227,8 +228,7 @@ class ProjectController(val hub: ChatController) {
         }
     }
 
-    /** Make [p] the current profile without leaving the session page; its cached lists show at once. */
-    /** Legacy: opens a fresh chat on profile [p] of the active host. The global profile is not changed. */
+    /** Opens a fresh chat on profile [p] of [hostId]. */
     fun enterProfile(p: String, hostId: String = hub.activeHostId()) { hub.openSession(hostId, p, null) }
 
     /** [prev] = (active id, archived ids) kept when projects.list fails; null = nothing known yet. */
@@ -258,7 +258,7 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** New chat whose working folder is the project's folder (so it lands in that project). */
-    fun newChatIn(p: Project?, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) {
+    fun newChatIn(p: Project?, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) {
         // null = "uncategorised": the Home project (no project), never the current/default one.
         val t = p ?: hub.projectsOf(hostId, prof).find { it.isHome }
         newChatNone = p == null && t == null
@@ -268,11 +268,11 @@ class ProjectController(val hub: ChatController) {
     /** Reloads the host+profile an action touched; the shown list is reloaded too when it is that pair. */
     private fun refreshAffected(hostId: String, prof: String) {
         hub.refreshHost(hostId)
-        if (hostId == hub.activeHostId() && prof == hub.lastProfile()) hub.conn.refreshSessions()
+        if (hostId == hub.activeHostId() && prof == hub.defaultProfileOf(hostId)) hub.conn.refreshSessions()
     }
 
     /** Re-home a stored session into a project by switching its working folder (what the desktop does). */
-    fun moveToProject(s: Session, p: Project, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun moveToProject(s: Session, p: Project, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         val cwd = p.path ?: p.homeCwd ?: hub.pc.pcHomeOf(hostId)
         if (cwd == null) { hub.error = s(Str.move_no_folder); return@launch }
         try {
@@ -282,7 +282,7 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** Move several sessions of the current profile into [p] (busy ones are skipped). */
-    fun moveManyToProject(list: List<Session>, p: Project, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun moveManyToProject(list: List<Session>, p: Project, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         val cwd = p.path ?: p.homeCwd ?: hub.pc.pcHomeOf(hostId)
         if (cwd == null) { hub.error = s(Str.move_no_folder); return@launch }
         // Sessions move in parallel (at most 4 at once); each is busy-checked on its own.
@@ -308,13 +308,13 @@ class ProjectController(val hub: ChatController) {
 
     /** Drops the chats and tabs of [ids] that belong to this host+profile; starts a new chat if the open one went. */
     private fun dropLocal(hostId: String, prof: String, ids: Set<String>) {
-        hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id in ids }
-        hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id in ids }
+        hub.chats.removeAll { it.profile == prof && it.hostId == hostId && it.id in ids }
+        hub.tabs.removeAll { it.profile == prof && it.hostId == hostId && it.id in ids }
         val cur = hub.cur   // only the open chat of this host+profile counts
-        if (cur.id in ids && cur.profile == prof && cur.hostId.ifEmpty { hub.activeHostId() } == hostId) hub.msg.newChat()
+        if (cur.id in ids && cur.profile == prof && cur.hostId == hostId) hub.msg.newChat()
     }
 
-    fun deleteMany(list: List<Session>, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun deleteMany(list: List<Session>, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         val ids = list.map { it.id }
         try {
             val failed = deleteIds(hostId, prof, ids)
@@ -325,7 +325,7 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** false = the session is busy and was not moved. */
-    suspend fun moveOne(s: Session, cwd: String, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()): Boolean {
+    suspend fun moveOne(s: Session, cwd: String, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)): Boolean {
         run {
             val g = hub.conn.gatewayFor(hostId, prof)
             val snap = g.call("session.resume", JSONObject().put("session_id", s.id).put("omit_messages", true))
@@ -337,7 +337,7 @@ class ProjectController(val hub: ChatController) {
                 val again = g.call("session.resume", JSONObject().put("session_id", s.id).put("omit_messages", true))
                 g.call("session.mutate", params(again.optInt("revision"), again.optInt("execution_generation")))
             }
-            hub.chats.find { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }?.liveId = null
+            hub.chats.find { it.profile == prof && it.hostId == hostId && it.id == s.id }?.liveId = null
         }
         return true
     }
@@ -350,14 +350,14 @@ class ProjectController(val hub: ChatController) {
     var ctxSettings by mutableStateOf<JSONObject?>(null)
     var ctxBusy by mutableStateOf(false)
     var ctxError by mutableStateOf<String?>(null)
-    fun loadCtxSettings(values: JSONObject? = null) = scope.launch {
+    fun loadCtxSettings(values: JSONObject? = null, hostId: String = hub.activeHostId()) = scope.launch {
         ctxBusy = true; ctxError = null
         try {
             val o = withContext(Dispatchers.IO) {
-                val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
-                val b = okhttp3.Request.Builder().url(hub.relayBaseOf().trimEnd('/') + "/config/context").header("Authorization", "Bearer $key")
+                val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
+                val b = okhttp3.Request.Builder().url(hub.relayBaseOf(hostId).trimEnd('/') + "/config/context").header("Authorization", "Bearer $key")
                 if (values != null) b.post(values.toString().toRequestBody("application/json".toMediaType()))
-                hub.relayHttp.newCall(b.build()).execute().use { r ->
+                hub.relayFor(hostId).http.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
                     if (!r.isSuccessful) throw ApiException(j.optString("error").ifBlank { "HTTP ${r.code}" })
                     j
@@ -372,14 +372,14 @@ class ProjectController(val hub: ChatController) {
     var modelSettings by mutableStateOf<JSONObject?>(null)
     var modelBusy by mutableStateOf(false)
     var modelError by mutableStateOf<String?>(null)
-    fun loadModelSettings(models: JSONObject? = null, profile: String = hub.lastProfile(), all: Boolean = false, hostId: String = hub.activeHostId()) = scope.launch {
+    fun loadModelSettings(models: JSONObject? = null, profile: String = hub.defaultProfileOf(hub.activeHostId()), all: Boolean = false, hostId: String = hub.activeHostId()) = scope.launch {
         modelBusy = true; modelError = null
         try {
             val o = withContext(Dispatchers.IO) {
                 val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
                 val b = RelayClient.authed(hub.relayBaseOf(hostId).trimEnd('/') + "/config/models?profile=" + java.net.URLEncoder.encode(profile.ifBlank { "default" }, "UTF-8"), key)
                 if (models != null) b.post((if (all) JSONObject(models.toString()).put("all_profiles", true) else models).toString().toRequestBody("application/json".toMediaType()))
-                hub.relayHttp.newCall(b.build()).execute().use { r ->
+                hub.relayFor(hostId).http.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
                     if (!r.isSuccessful) throw ApiException(j.optString("error").ifBlank { "HTTP ${r.code}" })
                     j
@@ -401,7 +401,7 @@ class ProjectController(val hub: ChatController) {
                 val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
                 val b = RelayClient.authed(hub.relayBaseOf(hostId).trimEnd('/') + "/config/delegation", key)
                 if (deleg != null) b.post(deleg.toString().toRequestBody("application/json".toMediaType()))
-                hub.relayHttp.newCall(b.build()).execute().use { r ->
+                hub.relayFor(hostId).http.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
                     if (!r.isSuccessful) throw ApiException(j.optString("error").ifBlank { "HTTP ${r.code}" })
                     j
@@ -424,7 +424,7 @@ class ProjectController(val hub: ChatController) {
                 val url = hub.relayBaseOf(hostId).trimEnd('/') + "/config/delegation/advanced?profile=" + java.net.URLEncoder.encode(profile, "UTF-8")
                 val b = RelayClient.authed(url, key)
                 if (body != null) b.post(body.toString().toRequestBody("application/json".toMediaType()))
-                hub.relayHttp.newCall(b.build()).execute().use { r ->
+                hub.relayFor(hostId).http.newCall(b.build()).execute().use { r ->
                     val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
                     if (!r.isSuccessful) throw ApiException(j.optString("error").ifBlank { "HTTP ${r.code}" })
                     j
@@ -458,11 +458,11 @@ class ProjectController(val hub: ChatController) {
         return Store.PUSH_KINDS.any { (ce?.optBoolean(it, true) ?: true) != (we?.optBoolean(it, true) ?: true) }
     }
 
-    private fun pushHttp(path: String, body: JSONObject?): JSONObject {
-        val key = hub.relayKeyOf() ?: throw ApiException(s(Str.err_set_key))
-        val b = okhttp3.Request.Builder().url(hub.relayBaseOf().trimEnd('/') + path).header("Authorization", "Bearer $key")
+    private fun pushHttp(path: String, body: JSONObject?, hostId: String = hub.activeHostId()): JSONObject {
+        val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
+        val b = okhttp3.Request.Builder().url(hub.relayBaseOf(hostId).trimEnd('/') + path).header("Authorization", "Bearer $key")
         if (body != null) b.post(body.toString().toRequestBody("application/json".toMediaType()))
-        return hub.relayHttp.newCall(b.build()).execute().use { r ->
+        return hub.relayFor(hostId).http.newCall(b.build()).execute().use { r ->
             val j = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
             if (!r.isSuccessful) throw ApiException(j.optString("error").ifBlank { "HTTP ${r.code}" })
             j
@@ -522,7 +522,7 @@ class ProjectController(val hub: ChatController) {
         }
     }
 
-    /** Per-session context window (used to max tokens) from session.stats (older gateways: session.usage); only sessions with a known max are listed. */
+    /** Per-session context window (used to max tokens) from session.stats; only sessions with a known max are listed. */
     var sessionCtx by mutableStateOf<Map<String, Pair<Long, Long>>>(emptyMap())
     /** lastActive each session had when its context was last fetched: unchanged sessions are not asked again (a refresh used to fire ~100 RPCs). */
     var lastCtxKey = ""
@@ -579,11 +579,11 @@ class ProjectController(val hub: ChatController) {
                     pick(rr)
                     // The probe made this session live on the PC; close it again (unless someone really has it open), or it would show as active.
                     val lid = rr?.optString("session_id")?.ifBlank { null }
-                    if (lid != null && id !in liveNow && hub.chats.none { it.id == id && it.profile == prof && it.hostId.ifEmpty { hostId } == hostId }) runCatching { g.call("session.close", JSONObject().put("session_id", lid)) }
+                    if (lid != null && id !in liveNow && hub.chats.none { it.id == id && it.profile == prof && it.hostId == hostId }) runCatching { g.call("session.close", JSONObject().put("session_id", lid)) }
                 }
                 ctxStamp[id] = x.lastActive ?: 0.0
                 sessionCtx = out.toMap()
-                out[id]?.let { (u, m) -> hub.chats.filter { it.profile == prof && it.id == id && it.hostId.ifEmpty { hostId } == hostId }.forEach { c -> c.ctxUsed = u; c.ctxMax = m } }
+                out[id]?.let { (u, m) -> hub.chats.filter { it.profile == prof && it.id == id && it.hostId == hostId }.forEach { c -> c.ctxUsed = u; c.ctxMax = m } }
             }
         } }
         jobs.forEach { it.join() }
@@ -591,11 +591,11 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** Move-to-project targets: always lists home (unfiled) first, even when the tree has no usable home node yet. */
-    fun moveTargets(hostId: String = hub.activeHostId()): List<Project> = moveTargets(hostId, hub.lastProfile())
+    fun moveTargets(hostId: String = hub.activeHostId()): List<Project> = moveTargets(hostId, hub.defaultProfileOf(hostId))
 
     /** Move targets of one host+profile: the shown list when that pair is open, otherwise its cached list. */
     fun moveTargets(hostId: String, prof: String): List<Project> {
-        val all = if (hostId == hub.activeHostId() && prof == hub.lastProfile()) projects else cachedFor(hostId, prof)?.second.orEmpty()
+        val all = if (hostId == hub.activeHostId() && prof == hub.defaultProfileOf(hostId)) projects else cachedFor(hostId, prof)?.second.orEmpty()
         val l = all.filter { !it.archived }
         val h = l.find { it.isHome }
         val home = (h ?: Project("__home", "home", null, true, false, false, emptyList())).let { it.copy(homeCwd = it.homeCwd ?: hub.pc.pcHomeOf(hostId)) }
@@ -603,7 +603,7 @@ class ProjectController(val hub: ChatController) {
     }
 
     /** Point a project at another folder: attach it as the primary path and detach the old one. */
-    fun changeProjectFolder(p: Project, folder: String, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun changeProjectFolder(p: Project, folder: String, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         try {
             val f = folder.trim()
             hub.conn.gatewayFor(hostId, prof).call("projects.add_folder", JSONObject().put("id", p.id).put("path", f).put("is_primary", true))
@@ -613,12 +613,12 @@ class ProjectController(val hub: ChatController) {
         } catch (e: Exception) { hub.conn.fail(e) }
     }
 
-    fun createProject(name: String, folder: String, mkdir: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun createProject(name: String, folder: String, mkdir: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         try {
             val f = folder.trim()
             if (mkdir) hub.pc.fsCall("mkdir", f, hostId = hostId)
             else {
-                val st = runCatching { hub.pc.fsCall("stat", f, hostId = hostId) }.getOrNull()   // older relay without /fs: skip the check
+                val st = runCatching { hub.pc.fsCall("stat", f, hostId = hostId) }.getOrNull()   // folder check unavailable: skip it
                 if (st != null && !st.optBoolean("exists")) { missingFolder = MissingFolder(name, f, hostId, prof); return@launch }
                 if (st != null && !st.optBoolean("dir")) throw ApiException(s(Str.not_a_folder, f))
             }
@@ -626,11 +626,11 @@ class ProjectController(val hub: ChatController) {
             refreshAffected(hostId, prof)
         } catch (e: Exception) { hub.conn.fail(e) }
     }
-    fun archiveProject(p: Project, restore: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun archiveProject(p: Project, restore: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         try { hub.conn.gatewayFor(hostId, prof).call("projects.archive", JSONObject().put("id", p.id).put("restore", restore)); refreshAffected(hostId, prof) } catch (e: Exception) { hub.conn.fail(e) }
     }
     /** Deletes the project grouping; with [deleteFolder] also its folder on the PC (via the relay, with guards). */
-    fun deleteProject(p: Project, deleteFolder: Boolean = false, deleteSessions: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun deleteProject(p: Project, deleteFolder: Boolean = false, deleteSessions: Boolean = false, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         try {
             if (deleteSessions) {
                 val ids = p.sessionIds.toSet()
@@ -646,14 +646,14 @@ class ProjectController(val hub: ChatController) {
             hub.conn.gatewayFor(hostId, prof).call("projects.delete", JSONObject().put("id", p.id)); refreshAffected(hostId, prof)
         } catch (e: Exception) { hub.conn.fail(e); refreshAffected(hostId, prof) }
     }
-    fun setActiveProject(p: Project?, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) = scope.launch {
+    fun setActiveProject(p: Project?, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) = scope.launch {
         val id = p?.takeUnless { it.isHome }?.id
         try {
             hub.conn.gatewayFor(hostId, prof).call("projects.set_active", if (id == null) JSONObject() else JSONObject().put("id", id))
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { hub.error = s(Str.set_active_failed, e.message ?: e.javaClass.simpleName); return@launch }
         // Only a confirmed change is shown. The shown value is for the current host+profile; others go to their cache entry.
-        if (hostId == hub.activeHostId() && prof == hub.lastProfile()) { activeProject = id }
+        if (hostId == hub.activeHostId() && prof == hub.defaultProfileOf(hostId)) { activeProject = id }
         else { val k = hostId + "|" + prof; otherData[k]?.let { otherData = otherData + (k to Triple(it.first, it.second, id)) } }
     }
 

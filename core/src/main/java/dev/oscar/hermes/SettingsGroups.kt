@@ -121,7 +121,7 @@ fun ModelSettingsGroup(vm: ChatViewModel) {
     } }
     fun effOf(o: JSONObject?) = o?.opt("reasoning_effort")?.takeIf { it != JSONObject.NULL }?.toString().orEmpty()
     val effs = remember(cur, hid, prof) { mutableStateMapOf<String, String>().apply {
-        put("main", effOf(cur?.optJSONObject("main")).ifBlank { vm.c.store.effortFor(hid, prof) })
+        put("main", effOf(cur?.optJSONObject("main")).ifBlank { vm.c.store.effortFor(hid) })
         put("delegation", effOf(cur?.optJSONObject("delegation")))
         put("aux:compression", effOf(cur?.optJSONObject("auxiliary")?.optJSONObject("compression")))
         cur?.optJSONObject("auxiliary")?.let { aux -> aux.keys().forEach { t -> put("aux:$t", effOf(aux.optJSONObject(t))) } }
@@ -133,7 +133,7 @@ fun ModelSettingsGroup(vm: ChatViewModel) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.effort_short), style = MaterialTheme.typography.bodyMedium)
                 ChoiceField(effs[slot].orEmpty(), SecureStore.EFFORTS.map { it to it.ifBlank { defLbl } }) { e ->
-                    effs[slot] = e; if (slot == "main") vm.c.store.setEffortFor(hid, prof, e) }
+                    effs[slot] = e; if (slot == "main") vm.c.store.setEffortFor(hid, e) }
             }
         }
     }

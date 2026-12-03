@@ -65,7 +65,7 @@ fun PairConfirm(vm: ChatViewModel) {
     val target = p.target?.let { vm.c.conn.registry.host(it) }
     AlertDialog(onDismissRequest = { vm.c.conn.cancelPair() },
         title = { Text(stringResource(R.string.srv_pair_title)) },
-        text = { Text(stringResource(R.string.srv_pair_text, p.url)) },
+        text = { Text(stringResource(R.string.srv_pair_text, p.name.ifBlank { p.addresses.first() })) },
         confirmButton = { TextButton(onClick = { vm.c.conn.resolvePair(replace = false) }) { Text(stringResource(R.string.host_pair_add)) } },
         dismissButton = { Row {
             if (target != null) TextButton(onClick = { vm.c.conn.resolvePair(replace = true) }) {

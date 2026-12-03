@@ -18,6 +18,7 @@ class AndroidPlatform(private val app: Application, private val store: Store) : 
     override val cacheDir: File get() = app.cacheDir
     private val res get() = L10n.wrap(app, store.lang)
     override fun string(key: String, vararg a: Any): String = res.getString(res.resources.getIdentifier(key, "string", res.packageName), *a)
+    override fun deviceName(): String = android.os.Build.MODEL.orEmpty().ifBlank { "Android" }
     override fun notifyReply(profile: String, session: String, title: String, text: String) {
         if (session.isBlank() || !store.replyNotifyOn()) {
             Notify.alert(app, title, text, force = true, profile = profile, session = session, kind = "reply")

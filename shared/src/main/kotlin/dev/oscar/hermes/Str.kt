@@ -77,5 +77,6 @@ object Str {
     const val set_active_failed = "set_active_failed"
     const val skill_busy = "skill_busy"
     const val no_key_set = "no_key_set"
+    const val host_revoked = "host_revoked"
     const val rst_health_timeout = "rst_health_timeout"
 }

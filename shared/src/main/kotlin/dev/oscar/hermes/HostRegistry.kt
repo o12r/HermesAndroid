@@ -36,9 +36,9 @@ class HostRegistry(private val store: Store) {
         store.activeHostId = id
     }
 
-    fun addHost(name: String, key: String, addresses: List<Address> = emptyList()): Host {
+    fun addHost(name: String, key: String, addresses: List<Address> = emptyList(), pcHostId: String = ""): Host {
         synchronized(this) {
-            val h = Host(newHostId(), name.trim(), key.trim(), normalizeAddresses(addresses))
+            val h = Host(newHostId(), name.trim(), key.trim(), normalizeAddresses(addresses), pcHostId.trim())
             commit(list.toList() + h)
             if (selected == null) selectHost(h.id)
             return h
@@ -61,7 +61,12 @@ class HostRegistry(private val store: Store) {
 
     fun renameHost(id: String, name: String) = edit(id) { it.copy(name = name.trim()) }
 
-    fun setHostKey(id: String, key: String) = edit(id) { it.copy(apiKey = key.trim()) }
+    /** A new key (a device token from a pair, or a typed key) also clears a revoked mark: the host can talk again. */
+    fun setHostKey(id: String, key: String) = edit(id) { it.copy(apiKey = key.trim(), revoked = false) }
+
+    fun setPcHostId(id: String, pcHostId: String) = edit(id) { it.copy(pcHostId = pcHostId.trim()) }
+
+    fun setRevoked(id: String, revoked: Boolean) = edit(id) { it.copy(revoked = revoked) }
 
     /** Adds an address at the end of the host's list. False if it is blank, already there, or the host is unknown. */
     fun addAddress(hostId: String, url: String, note: String? = null): Boolean {

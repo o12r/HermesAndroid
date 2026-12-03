@@ -112,7 +112,7 @@ class PcController(val hub: ChatController) {
     suspend fun inboxWatch() = coroutineScope {
         val watching = HashSet<String>()
         while (true) {
-            if (store.hasKey) for (h in hub.conn.registry.hosts()) if (watching.add(h.id)) launch { watchHost(h.id) }
+            if (store.paired) for (h in hub.conn.registry.hosts()) if (watching.add(h.id)) launch { watchHost(h.id) }
             delay(3000)
         }
     }
@@ -122,7 +122,7 @@ class PcController(val hub: ChatController) {
         var known: Set<String> = emptySet()
         while (true) {
             val h = hub.conn.registry.hosts().firstOrNull { it.id == hid } ?: return
-            if (!store.hasKey) { delay(3000); continue }
+            if (!store.paired) { delay(3000); continue }
             val items = try {
                 withContext(Dispatchers.IO) { Inbox.listOn(hub.conn.registry.relayBase(hid), h.apiKey, hid, wait = 25, known = known) }
             } catch (e: CancellationException) { throw e

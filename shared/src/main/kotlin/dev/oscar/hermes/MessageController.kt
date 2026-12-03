@@ -57,7 +57,7 @@ class MessageController(val hub: ChatController) {
     private fun reloadGenOf(c: Chat): Int = synchronized(reloadGens) { reloadGens[c] ?: 0 }
     private fun bumpReloadGen(c: Chat) = synchronized(reloadGens) { reloadGens[c] = (reloadGens[c] ?: 0) + 1 }
 
-    /** Share this device's reply stats with the PC relay (best effort; an older relay just 404s). */
+    /** Share this device's reply stats with the PC relay (best effort). */
     fun pushReplyStats(sid: String, hostId: String = hub.activeHostId()) = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
         runCatching { hub.relayFor(hostId).json("POST", "/stats", JSONObject().put("session", sid).put("stats", store.replyStatsJson(sid)).toString()) }
     }
@@ -73,14 +73,12 @@ class MessageController(val hub: ChatController) {
     /** From a notification tap: open [id] of [prof] on [hostId] (null = active host). The global profile is not changed. */
     fun openFromNotification(hostId: String?, prof: String?, id: String) {
         val h = hostId?.takeIf { hub.conn.registry.host(it) != null } ?: hub.activeHostId()
-        hub.openSession(h, prof ?: hub.lastProfile(), id)
+        hub.openSession(h, prof ?: hub.defaultProfileOf(h), id)
         hub.refreshHost(h)
     }
-    /** Legacy: notification of the active host. */
-    fun openFromNotification(prof: String?, id: String) = openFromNotification(null, prof, id)
 
     /** Opens a stored session of [prof] on [hostId] (the active host and profile by default). */
-    fun open(s: Session, hostId: String = hub.activeHostId(), prof: String = hub.lastProfile()) {
+    fun open(s: Session, hostId: String = hub.activeHostId(), prof: String = hub.defaultProfileOf(hostId)) {
         val c = hub.chatFor(hostId, prof, s.id, s.title)
         if (s.title != null) c.title = s.title
         c.projectId = hub.proj.projects.find { s.id in it.sessionIds }?.id ?: c.projectId
@@ -191,7 +189,7 @@ class MessageController(val hub: ChatController) {
 
     /** Revision-fenced session.mutate for chat [c] (default: the open chat), via c's own host and profile gateway. */
     suspend fun mutate(operation: String, payload: JSONObject, c: Chat = hub.cur): JSONObject {
-        val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); val sid = hub.conn.ensureLive(g, c)
+        val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
         fun params() = JSONObject().put("session_id", sid).put("request_id", UUID.randomUUID().toString())
             .put("expected_revision", c.revision).put("expected_generation", c.generation).put("operation", operation).put("payload", payload)
         return try { g.call("session.mutate", params()) } catch (e: ApiException) {
@@ -234,7 +232,7 @@ class MessageController(val hub: ChatController) {
     fun newChat(hostId: String = "", prof: String = "", projectId: String? = null) {
         val last = hub.lastOpened()
         val h = hostId.takeIf { hub.conn.registry.host(it) != null } ?: last?.first ?: hub.activeHostId()
-        val p = prof.ifBlank { if (last != null && last.first == h) last.second else hub.profilesOf(h).firstOrNull() ?: hub.lastProfile() }
+        val p = prof.ifBlank { if (last != null && last.first == h) last.second else hub.profilesOf(h).firstOrNull() ?: "default" }
         val project = if (projectId != null) hub.projectsOf(h, p).find { it.id == projectId }
             else hub.proj.newChatCwd?.let { cwd -> hub.proj.projects.find { it.path == cwd || it.homeCwd == cwd } } ?: (if (hub.proj.newChatNone) null else hub.proj.fabProject)
         val c = hub.chatFor(h, p, null)   // id null = always a new chat; registers it in chats
@@ -296,7 +294,7 @@ class MessageController(val hub: ChatController) {
             val files = store.sessionFiles(id)
             // Files older than the loaded window belong to older turns: placeByTime would stack them above the first message.
             val winStart = if (page.hasOlder) c.messages.firstOrNull { it.ts > 0 }?.ts ?: 0L else 0L
-            files.filter { (n, _, _) -> !Internal.mediaNamed(c.messages, n) }.forEach { (n, u, t) -> val ft = if (t > 0) t else legacyFileTime(u); if (ft >= winStart) placeByTime(c, UiMsg("file", n, file = u.ifBlank { null }, session = id, ts = ft)) }
+            files.filter { (n, _, _) -> !Internal.mediaNamed(c.messages, n) }.forEach { (n, u, t) -> val ft = if (t > 0) t else fileTime(u); if (ft >= winStart) placeByTime(c, UiMsg("file", n, file = u.ifBlank { null }, session = id, ts = ft)) }
             c.messages.addAll(failed); cards.forEach { placeCard(c, it) }; c.loaded = true
             c.oldestLoadedOffset = page.nextOffset; c.loadedTurns = page.turns; c.hasMoreHistory = page.hasOlder
             if (!c.streaming) saveTranscript(c, id)
@@ -341,7 +339,7 @@ class MessageController(val hub: ChatController) {
             // A batch without any timed message has no known lower bound: use the upper bound only; the duplicate check keeps repeats out.
             val newStart = if (page.hasOlder) ui.firstOrNull { it.ts > 0 }?.ts ?: 0L else 0L
             if (oldStart > 0L) store.sessionFiles(id).filter { (n, _, _) -> !Internal.mediaNamed(c.messages, n) }.forEach { (n, u, t) ->
-                val ft = if (t > 0) t else legacyFileTime(u)
+                val ft = if (t > 0) t else fileTime(u)
                 if (ft >= newStart && ft < oldStart && c.messages.none { it.role == "file" && it.text == n && it.ts == ft })
                     placeByTime(c, UiMsg("file", n, file = u.ifBlank { null }, session = id, ts = ft))
             }
@@ -357,7 +355,7 @@ class MessageController(val hub: ChatController) {
     fun rename(s: Session, title: String, hostId: String, prof: String) = scope.launch {
         try { hub.apiFor(hostId, prof).rename(s.id, title); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
     fun delete(s: Session, hostId: String, prof: String) = scope.launch {
-        try { hub.apiFor(hostId, prof).delete(s.id); hub.chats.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; hub.tabs.removeAll { it.profile == prof && it.hostId.ifEmpty { hub.activeHostId() } == hostId && it.id == s.id }; if (hub.cur.id == s.id && hub.cur.profile == prof && hub.cur.hostId.ifEmpty { hub.activeHostId() } == hostId) newChat(hostId); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
+        try { hub.apiFor(hostId, prof).delete(s.id); hub.chats.removeAll { it.profile == prof && it.hostId == hostId && it.id == s.id }; hub.tabs.removeAll { it.profile == prof && it.hostId == hostId && it.id == s.id }; if (hub.cur.id == s.id && hub.cur.profile == prof && hub.cur.hostId.ifEmpty { hub.activeHostId() } == hostId) newChat(hostId); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
 
     // ---------- sending ----------
     fun send(text: String) {
@@ -390,7 +388,7 @@ class MessageController(val hub: ChatController) {
             "delete" -> {
                 val c = hub.cur   // captured once: the chat the command was typed in
                 val id = c.id
-                val hostId = c.hostId.ifEmpty { hub.activeHostId() }
+                val hostId = c.hostId
                 if (id == null) note(s(Str.note_no_delete))
                 else if (arg != "confirm") note(s(Str.note_delete_confirm))
                 else scope.launch { try { hub.apiFor(hostId, c.profile).delete(id); newChat(hostId, c.profile); hub.openPage("sessions") } catch (e: Exception) { hub.conn.fail(e) } }
@@ -426,7 +424,7 @@ class MessageController(val hub: ChatController) {
                 if (!noop) {
                     // Reload the compacted transcript of this chat, then show the result after it (reloading clears notes).
                     if (target != null && target != c.id) { c.id = target; c.liveId = null }
-                    if (c.id != null) { loadMessagesInto(c); runCatching { val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); hub.conn.ensureLive(g, c) } }
+                    if (c.id != null) { loadMessagesInto(c); runCatching { val g = hub.conn.gatewayFor(c.hostId, c.profile); hub.conn.ensureLive(g, c) } }
                 }
                 noteIn(c, if (noop) s(Str.compress_noop) + if (detail.isNotBlank()) "\n$detail" else ""
                     else s(Str.compressed) + if (detail.isNotBlank()) "\n$detail" else "")
@@ -454,7 +452,7 @@ class MessageController(val hub: ChatController) {
         val c = hub.cur   // captured now: the reply goes into this chat even if another is opened meanwhile
         c.messages.add(UiMsg("user", t))
         try {
-            val g = hub.conn.gatewayFor(hub.conn.hostOfChat(c), c.profile); val sid = hub.conn.ensureLive(g, c)
+            val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
             val r = g.call("slash.exec", JSONObject().put("session_id", sid).put("command", t))
             val type = r.optString("type")
             val msg = r.optString("message").ifBlank { null }
@@ -491,7 +489,7 @@ class MessageController(val hub: ChatController) {
     /** Put a task card where it started: before the first message sent after its start (not always at the bottom, e.g. after a restart). */
     /** Insert [m] before the first user/assistant message that is newer than it (files without a known time go last). */
     /** Files saved before arrival times were recorded: use the saved file's own modified/added time (MAX = unknown, goes last). */
-    suspend fun legacyFileTime(uri: String): Long = platform.fileTimeAsync(uri)
+    suspend fun fileTime(uri: String): Long = platform.fileTimeAsync(uri)
 
     fun placeByTime(c: Chat, m: UiMsg) = hub.engine.placeByTime(c, m)
     fun placeCard(c: Chat, card: UiMsg) = hub.engine.placeCard(c, card)

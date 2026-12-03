@@ -58,19 +58,8 @@ class ConnectionController(val hub: ChatController) {
     /** The connection of [hostId], or null when the host is unknown. */
     fun connection(hostId: String): HostConnection? = connections[hostId]
 
-    /**
-     * The host a chat belongs to. A chat with no host id (older chats) is stamped once, with the active host as it is
-     * first resolved (at start-up for the open chats), so it never moves when the selected host changes later.
-     */
-    fun hostOfChat(c: Chat): String {
-        if (c.hostId.isEmpty()) registry.activeHostId?.let { c.hostId = it }
-        return c.hostId
-    }
-    /** The profile to use with host [hid]: the one the chat last opened on that host, else the host's first profile. */
-    fun ownProfileOf(hid: String): String =
-        hub.lastOpened()?.takeIf { it.first == hid }?.second ?: hub.profilesOf(hid).firstOrNull() ?: "default"
     /** The open chats of [hostId]. */
-    fun chatsOf(hostId: String): List<Chat> = hub.chats.filter { hostOfChat(it) == hostId }
+    fun chatsOf(hostId: String): List<Chat> = hub.chats.filter { it.hostId == hostId }
 
     /** True when a LAN sweep may start now (one per minute across all hosts); a true result starts that minute. */
     fun claimLanScan(): Boolean = synchronized(lanScanLock) {
@@ -105,10 +94,6 @@ class ConnectionController(val hub: ChatController) {
         get() = active.profiles
         set(v) { active.profiles = v }
     fun profileNames() = profiles.map { it.first }
-    /** Fixed profile order: the user's saved order, then alphabetical; never by recent use. */
-    var profileOrder: List<String>
-        get() = active.profileOrder
-        set(v) { active.profileOrder = v }
     val orderedProfiles: List<Pair<String, String>> get() = active.orderedProfiles
     fun saveProfileOrder(names: List<String>) = active.saveProfileOrder(names)
     /** Scan the active host's Hermes profiles (profiles.list over the relay). */
@@ -117,7 +102,6 @@ class ConnectionController(val hub: ChatController) {
     // desktop-protocol state: the active host's gateways, one per profile
     val gws: MutableMap<String, GatewayWs> get() = active.gws
     val gwLock get() = active.gwLock
-    val gw get() = gws[hub.lastProfile()]
 
     /** Banner Cancel: stop waiting on the current request, drop reconnect attempts on every host, and clear the banner. */
     fun cancelRequest() {
@@ -147,7 +131,7 @@ class ConnectionController(val hub: ChatController) {
 
     /** The relay's /health object when [url] is a Hermes phone relay, else null. */
     suspend fun probeRelay(url: String, key: String, ms: Long): JSONObject? =
-        runCatching { withTimeout(ms) { ApiClient(url, hub.lastProfile(), key).healthInfo() } }.getOrNull()?.takeIf { it.optString("relay") == "hermes-phone-relay" }
+        runCatching { withTimeout(ms) { ApiClient(url, "default", key).healthInfo() } }.getOrNull()?.takeIf { it.optString("relay") == "hermes-phone-relay" }
 
     // ---------- scan candidates (never added without confirmation) ----------
     /** A relay found by scanning: its address, the PC's name (empty when the relay is too old to send one) and the id of the host whose key found it. */
@@ -222,45 +206,67 @@ class ConnectionController(val hub: ChatController) {
     }
 
     // ---------- pairing ----------
-    /** A hermes://pair link waiting for the user. [target] is the host whose key it would replace. */
-    data class PairRequest(val url: String, val lan: String, val key: String, val target: String? = null)
+    /** A claimed pair waiting for the user's choice. [target] is the host the token would replace. The token is never shown. */
+    data class PairRequest(val token: String, val pcHostId: String, val name: String, val addresses: List<String>, val target: String? = null)
     var pendingPair by mutableStateOf<PairRequest?>(null)
     /** One-off UI notice as a string key (e.g. host_pair_auto_merged); the UI shows it and clears it. */
     var notice by mutableStateOf<String?>(null)
 
     /**
-     * A pair link whose key is a known host's joins that host as addresses; with no host yet it creates one. Any other
-     * key is asked first (new host / replace the key of the target host / cancel). True = applied now.
+     * Pairs from a scanned or opened `hermes://pair?v=2` link: claims its code at the first address that answers, then
+     * merges into the host with the same PC id (automatic), creates the first host, or asks the user (pendingPair).
+     * Returns null when paired or waiting for the user's choice; otherwise the string key of the error to show.
      */
-    fun requestPair(url: String, lan: String, key: String): Boolean {
-        val u = normUrl(url); val l = normUrl(lan)
-        val urls = listOf(u, l).filter { it.isNotBlank() }
-        val k = key.trim()
-        val same = registry.hosts().firstOrNull { it.apiKey.isNotBlank() && it.apiKey == k }
-        if (same != null) { attachAddresses(same.id, urls); relinked(same.id); notice = "host_pair_auto_merged"; return true }
-        if (registry.hosts().isEmpty()) { relinked(registry.addHost("", k, urls.map { Address(it) }).id); return true }
-        val target = registry.hostOfAddress(u)?.id ?: registry.hostOfAddress(l)?.id ?: registry.activeHostId
-        pendingPair = PairRequest(u, l, k, target)
-        return false
+    suspend fun pairFromLink(text: String): String? {
+        val link = PairLink.parse(text) ?: return "pair_err_link"
+        val ok = when (val res = PairClaim.claim(link, platform.deviceName(), platform.platformName())) {
+            is ClaimResult.Ok -> res
+            is ClaimResult.Failed -> return res.key
+        }
+        val same = registry.hosts().firstOrNull { ok.hostId.isNotBlank() && it.pcHostId == ok.hostId }
+        if (same != null) {
+            registry.setHostKey(same.id, ok.token)     // replaces the old key and clears a revoked mark
+            registry.setPcHostId(same.id, ok.hostId)
+            attachAddresses(same.id, ok.addresses)
+            relinked(same.id)
+            notice = "host_pair_auto_merged"
+            return null
+        }
+        if (registry.hosts().isEmpty()) {
+            relinked(registry.addHost("", ok.token, ok.addresses.map { Address(it) }, ok.hostId).id)
+            return null
+        }
+        val target = registry.hostOfAddress(ok.addresses.first())?.id ?: registry.activeHostId
+        pendingPair = PairRequest(ok.token, ok.hostId, ok.name, ok.addresses, target)
+        return null
     }
 
-    /** The pair dialog's choice: [replace] gives the target host this key (its addresses join it); otherwise the pair becomes a new host. */
+    /** The pair dialog's choice: [replace] gives the target host this device token (its addresses join it); otherwise the pair becomes a new host. */
     fun resolvePair(replace: Boolean) {
         val p = pendingPair ?: return
         pendingPair = null
-        val urls = listOf(p.url, p.lan).filter { it.isNotBlank() }
         val target = p.target
         if (replace && target != null && registry.host(target) != null) {
-            if (p.key.isNotBlank()) registry.setHostKey(target, p.key)     // a blank key never overwrites a host's key
-            attachAddresses(target, urls)
+            registry.setHostKey(target, p.token)
+            registry.setPcHostId(target, p.pcHostId)
+            attachAddresses(target, p.addresses)
             relinked(target)
         } else {
-            relinked(registry.addHost("", p.key, urls.map { Address(it) }).id)
+            relinked(registry.addHost("", p.token, p.addresses.map { Address(it) }, p.pcHostId).id)
         }
     }
 
     /** The pair dialog's Cancel. */
     fun cancelPair() { pendingPair = null }
+
+    /**
+     * The PC refused this host's key (HTTP 401, or a websocket closed with 4401). A device token is revoked on the PC,
+     * so the host is marked revoked and must pair again. An API key is left alone.
+     */
+    fun keyRefused(hostId: String) {
+        val h = registry.host(hostId) ?: return
+        if (DeviceTokens.isDeviceToken(h.apiKey) && !h.revoked) registry.setRevoked(hostId, true)
+    }
 
     /** Adds [urls] to [hostId] and puts them first, in order; each url is taken away from any other host first. */
     private fun attachAddresses(hostId: String, urls: List<String>) {
@@ -346,8 +352,6 @@ class ConnectionController(val hub: ChatController) {
     suspend fun resync(prof: String) = active.resync(prof)
 
     // ---------- gateway connection ----------
-    suspend fun gateway(): GatewayWs = gatewayFor(hub.lastProfile())
-
     /** The active host's gateway for [prof]. */
     suspend fun gatewayFor(prof: String): GatewayWs = active.gatewayFor(prof)
 
@@ -380,14 +384,14 @@ class ConnectionController(val hub: ChatController) {
         snap.optJSONObject("info")?.let { adoptServerModel(c, it) }
         val live = snap.getString("session_id").also { c.liveId = it }
         snap.optJSONArray("prompts")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { pr ->
-            scope.launch(main) { hub.engine.onEvent(hostOfChat(c), c.profile, pr.optString("kind") + ".request", live, pr) } } }
+            scope.launch(main) { hub.engine.onEvent(c.hostId, c.profile, pr.optString("kind") + ".request", live, pr) } } }
         val running = snap.optBoolean("running")
         // The gateway snapshot is authoritative: it clears a stale streaming flag (a turn that finished elsewhere) and sets it
         // for a turn running on the PC. A turn this client submitted itself stays streaming until its reply completes.
         val busy = running || c.ownTurnLive()
         val was = c.streaming
         withContext(main) { c.streaming = busy }
-        platform.log("chatSync", "attach hostId=${hostOfChat(c)} session=${c.id} live=${c.liveId} running=$running own=${c.ownTurnLive()} streaming $was -> $busy")
+        platform.log("chatSync", "attach hostId=${c.hostId} session=${c.id} live=${c.liveId} running=$running own=${c.ownTurnLive()} streaming $was -> $busy")
         return running
     }
 
@@ -429,14 +433,14 @@ class ConnectionController(val hub: ChatController) {
         try {
             val ok = h.pickAddress()
             if (isActive) {
-                withTimeout(5000) { hub.api().health() }     // throws when the active host cannot be reached
+                withTimeout(5000) { h.api(hub.defaultProfileOf(h.hostId)).health() }     // throws when the active host cannot be reached
                 hub.offline = false; hub.error = null
                 refreshSessions(); if (hub.proj.modelOptions == null) hub.proj.loadMeta()
             } else {
                 if (!ok) return
                 hub.refreshHost(h.hostId).join()
             }
-            val profs = chatsOf(h.hostId).map { it.profile } + (if (isActive) listOf(ownProfileOf(h.hostId)) else emptyList())
+            val profs = chatsOf(h.hostId).map { it.profile } + (if (isActive) listOf(hub.defaultProfileOf(h.hostId)) else emptyList())
             for (prof in profs.distinct()) runCatching { h.resync(prof) }
         } catch (e: CancellationException) {
             throw e
@@ -462,7 +466,7 @@ class ConnectionController(val hub: ChatController) {
         coroutineScope {
             connections.values.toList().map { h -> async {      // each host's tabs go to that host's own relay
                 val arr = JSONArray()
-                tabs.filter { hostOfChat(it) == h.hostId }.forEach { c -> arr.put(JSONObject().put("profile", c.profile).put("id", c.id)) }
+                tabs.filter { it.hostId == h.hostId }.forEach { c -> arr.put(JSONObject().put("profile", c.profile).put("id", c.id)) }
                 runCatching { hub.relayFor(h.hostId).json("POST", "/tabs", JSONObject().put("device", hub.deviceId).put("tabs", arr).toString()) }
             } }.awaitAll()
         }
@@ -482,7 +486,7 @@ class ConnectionController(val hub: ChatController) {
                             .groupBy({ it.optString("profile") }, { it.optString("id") }).mapValues { it.value.toSet() }
                     }.getOrDefault(emptyMap())
                 }
-                val mine = tabs.filter { hostOfChat(it) == h.hostId }.groupBy({ it.profile }, { it.id!! }).mapValues { it.value.toSet() }
+                val mine = tabs.filter { it.hostId == h.hostId }.groupBy({ it.profile }, { it.id!! }).mapValues { it.value.toSet() }
                 val extra = (remote.keys + mine.keys).associateWith { p -> remote[p].orEmpty() + mine[p].orEmpty() }
                 val profs = (hub.proj.expandedProfiles.filter { it.startsWith(h.hostId + "|") }.map { it.removePrefix(h.hostId + "|") } +
                     listOfNotNull(hub.lastOpened()?.takeIf { it.first == h.hostId }?.second) + chatsOf(h.hostId).map { it.profile }).distinct()
@@ -502,7 +506,7 @@ class ConnectionController(val hub: ChatController) {
     private fun startSessionsLoad(): Job = scope.launch {
         hub.loading = true
         val hid = hub.activeHostId()
-        val prof = ownProfileOf(hid)     // (hid, prof) is one host's own pair: its cache key and its gateway
+        val prof = hub.defaultProfileOf(hid)     // (hid, prof) is one host's own pair: its cache key and its gateway
         try {
             hub.proj.primeCtx(hid, prof)
             loadLive()
@@ -535,9 +539,9 @@ class ConnectionController(val hub: ChatController) {
         try {
             val c = hub.cur
             if (c.id != null && !c.streaming) hub.msg.loadMessagesInto(c)
-            if (c.id != null) { runCatching { ensureLive(gatewayFor(hostOfChat(c), c.profile), c) }; hub.loadChatCtx(c) }
+            if (c.id != null) { runCatching { ensureLive(gatewayFor(c.hostId, c.profile), c) }; hub.loadChatCtx(c) }
             // The chat's own host is reloaded (the shown list only when that host is the active one).
-            val h = hostOfChat(c)
+            val h = c.hostId
             if (h == hub.activeHostId()) refreshSessions().join() else hub.refreshHost(h).join()
         } finally { chatRefreshing = false }
     }
@@ -565,38 +569,11 @@ class ConnectionController(val hub: ChatController) {
         }
     }
 
-    /** Probes [servers] of the active host (plus the gateway found on our subnet). */
-    fun testConnections(servers: List<String>) = scope.launch { active.probeNow(servers) }
-
     /** Probes every host's addresses in parallel; each host fills its own probes. */
     fun testConnections() = scope.launch {
         coroutineScope { connections.values.toList().map { h -> async { h.probeNow(h.addressUrls()) } }.awaitAll() }
     }
 
-    /**
-     * Settings save for the active host: [servers] become its addresses (in that order) and [key], when not blank, its key.
-     * With no host yet, one is created.
-     */
-    fun saveSettings(servers: List<String>, key: String?) {
-        val urls = servers.map { normUrl(it) }.filter { it.isNotEmpty() }.distinct()
-        val hid = registry.activeHostId ?: registry.addHost("", key.orEmpty(), emptyList()).id
-        if (!key.isNullOrBlank()) registry.setHostKey(hid, key)
-        val current = registry.host(hid)?.addresses?.map { it.url }.orEmpty()
-        current.filter { it !in urls }.forEach { registry.removeAddress(hid, it) }
-        urls.filter { it !in current }.forEach { registry.addAddress(hid, it) }
-        registry.moveAddress(hid, urls)
-        registry.setActiveAddress(hid, null)
-        syncHosts(); refreshActiveAddresses()
-        connections[hid]?.closeGateways(); chatsOf(hid).forEach { it.liveId = null }
-        scope.launch {
-            try {
-                pickRelay(); withTimeout(5000) { hub.api().health() }; hub.api().sessions()
-                gateway(); hub.status = s(Str.connected_relay)
-                hub.error = null; hub.offline = false; hub.openPage("sessions"); hub.proj.loadMeta()
-            } catch (e: Exception) { fail(e) }
-        }
-    }
-
     // Runs after every property above is initialised (sessionsRun, sessionsNext, chatRefreshing, ...).
-    init { syncHosts(); (hub.chats + hub.tabs + hub.cur).forEach { hostOfChat(it) } }
+    init { syncHosts() }
 }

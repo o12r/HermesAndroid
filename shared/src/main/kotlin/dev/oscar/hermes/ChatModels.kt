@@ -49,8 +49,8 @@ data class Clarify(val reqId: String, val questions: List<ClarifyQ>, val gen: In
 
 /** State of one conversation. Kept per chat so several can run at once and events never land in the wrong one. */
 class Chat(val profile: String, id: String?, title: String?,
-    /** Host this chat runs on: identity is (hostId, profile, id). "" = the active host at creation. */
-    var hostId: String = "") {
+    /** Host this chat runs on: identity is (hostId, profile, id). */
+    var hostId: String) {
     /** Non-null for a page tab ("settings" / "pc"), not a conversation. */
     var page: String? = null
     var id by mutableStateOf(id)                 // stored session id (null until a new chat is created)

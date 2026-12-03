@@ -3,7 +3,7 @@
     python pair_page.py <out.html> <apk_url> <pair_link>
 
 Needs `segno` (pure Python). install.ps1 installs it into launchers\\pylib and puts that on PYTHONPATH.
-The pairing link contains the API key: the page is written to the user's own folder and never served.
+The pairing link holds a one-time code (valid 5 min) and the relay addresses, never the API key. The page is written to the user's own folder and never served.
 """
 import html, sys
 
@@ -27,9 +27,9 @@ h2{{margin-bottom:4px}} .warn{{color:#a40}}</style>
   <p>用手机相机扫码下载并安装（首次需允许"安装未知应用"）。<br>Scan with the phone camera, download and install.</p>
   {qr_svg(apk_url)}<p><code>{html.escape(apk_url)}</code></p></div>
  <div class="card"><h2>② 配对 / Pair</h2>
-  <p>装好后用相机扫这个码，选择用 Hermes 打开，就会自动填好地址和密钥。<br>After installing, scan this and open it with Hermes.</p>
+  <p>装好后用相机扫这个码，选择用 Hermes 打开，就会自动配对。<br>After installing, scan this and open it with Hermes.</p>
   {qr_svg(pair)}
-  <p class="warn">此二维码包含 API 密钥，不要分享。<br>This code contains your API key. Don't share it.</p></div>
+  <p class="warn">此二维码是一次性配对码，约 5 分钟内有效，用过即失效。<br>This is a one-time pairing code, valid about 5 minutes.</p></div>
 </div>
 <p>手机需要和电脑在同一个 Tailscale 网络（或同一 Wi-Fi）。Phone and PC must be on the same Tailscale network (or Wi-Fi).</p>
 </html>"""

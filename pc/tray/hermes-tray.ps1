@@ -26,7 +26,6 @@ if (-not $created) { exit 0 }    # already running
 $HH      = Join-Path $env:LOCALAPPDATA "hermes"
 $Launch  = Join-Path $HH "launchers"
 $Log     = Join-Path $Launch "phone-relay.log"
-$Install = Join-Path $Launch "install.ps1"
 $Port    = 8643
 $RunKey  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunName = "HermesAndroidTray"
@@ -60,13 +59,6 @@ $script:AutoTs = Get-Setting "autoTailscale" $true
 $script:AutoHotspot = Get-Setting "autoHotspot" $false
 $HsPs   = Join-Path $Launch "hotspot.ps1"
 $HsRes  = Join-Path $Launch "hotspot.result"
-
-function Get-Key {
-    $f = Join-Path $HH ".env"
-    if (-not (Test-Path $f)) { return $null }
-    $l = Get-Content $f | Where-Object { $_ -match '^API_SERVER_KEY=.+' } | Select-Object -First 1
-    if ($l) { $l.Substring(15).Trim() } else { $null }
-}
 
 # App icon = the phone app's launcher icon (black tile, white H) drawn as a PC monitor (stand + base) so the two differ.
 function New-BaseBitmap([int]$n) {
@@ -146,11 +138,8 @@ function Check-Relay {
     "bad"
 }
 function Check-Gateway {
-    $k = Get-Key; if (-not $k) { return "bad" }
-    try {
-        $r = Invoke-WebRequest "http://127.0.0.1:$Port/api/sessions?profile=default&limit=1" -Headers @{ Authorization = "Bearer $k" } -UseBasicParsing -TimeoutSec 20
-        if ($r.StatusCode -eq 200) { return "ok" }
-    } catch {}
+    # Loopback-only relay route: the relay mints a gateway ticket itself, so no key is needed here.
+    try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/gateway/check" -TimeoutSec 20).ok -eq $true) { return "ok" } } catch {}
     "bad"
 }
 function Check-Tailscale {
@@ -380,6 +369,127 @@ function Restart-Relay {
 }
 
 # ---------------------------------------------------------------- UI
+# ---- pairing (in this process: no extra console window, no extra taskbar entry) -----------------------------
+# Relay calls are localhost-only on the relay (POST /pair/new, /pair/cancel, GET /pair/devices, POST /pair/devices/revoke, GET /gateway/check).
+# Event handlers run in script scope, so anything they read is kept in $script: variables.
+$script:pairForm = $null; $script:pairTip = $null; $script:devForm = $null; $script:devList = $null
+function Relay-Api([string]$method, [string]$path, $body = $null) {
+    $p = @{ Method = $method; Uri = "http://127.0.0.1:$Port$path"; TimeoutSec = 10 }
+    if ($null -ne $body) { $p.Body = ($body | ConvertTo-Json -Compress); $p.ContentType = "application/json" }
+    Invoke-RestMethod @p
+}
+function Set-ClipText([string]$text) {
+    try { [System.Windows.Forms.Clipboard]::SetText($text); return $true } catch { return $false }
+}
+function Show-PairWindow {
+    if ($script:pairForm -and -not $script:pairForm.IsDisposed) { $script:pairForm.Activate(); return }
+    try { $j = Relay-Api "POST" "/pair/new" }
+    catch { $toast.Show(4000, "Hermes relay", (T "Could not create a pairing code: the relay is not running." "无法创建配对码：中继未运行。"), "Warning"); return }
+    if (-not $j.qr_png) {
+        Relay-Api "POST" "/pair/cancel" @{ code = $j.code } | Out-Null
+        $toast.Show(5000, "Hermes relay", (T "QR code unavailable: $($j.qr_error)" "二维码不可用：$($j.qr_error)"), "Warning"); return
+    }
+    $script:pairCode = [string]$j.code; $script:pairLink = [string]$j.link
+    $script:pairEnd = [DateTime]::UtcNow.AddSeconds([int]$j.expires_in)
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = T "Hermes pairing" "Hermes 配对"
+    $f.FormBorderStyle = "FixedDialog"; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $f.ShowInTaskbar = $false; $f.TopMost = $true; $f.StartPosition = "CenterScreen"
+    $f.ClientSize = New-Object System.Drawing.Size(340, 430)
+    try { $f.Icon = [System.Drawing.Icon]::FromHandle((Get-RelayBitmap 64).GetHicon()) } catch {}
+    $bytes = [Convert]::FromBase64String([string]$j.qr_png)
+    $ms = New-Object System.IO.MemoryStream(, $bytes)
+    $img = [System.Drawing.Image]::FromStream($ms)
+    $pb = New-Object System.Windows.Forms.PictureBox
+    $pb.Image = $img; $pb.SizeMode = "Zoom"; $pb.Size = New-Object System.Drawing.Size(300, 300)
+    $pb.Location = New-Object System.Drawing.Point(20, 12); $pb.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $script:pairPb = $pb
+    $script:pairTip = New-Object System.Windows.Forms.ToolTip
+    $script:pairTip.SetToolTip($pb, (T "Click to copy the pairing link" "点击复制配对链接"))
+    $lblCode = New-Object System.Windows.Forms.Label
+    $lblCode.Text = $script:pairCode; $lblCode.Font = New-Object System.Drawing.Font("Consolas", 18, [System.Drawing.FontStyle]::Bold)
+    $lblCode.AutoSize = $false; $lblCode.TextAlign = "MiddleCenter"
+    $lblCode.Size = New-Object System.Drawing.Size(300, 36); $lblCode.Location = New-Object System.Drawing.Point(20, 318)
+    $lblTime = New-Object System.Windows.Forms.Label
+    $lblTime.AutoSize = $false; $lblTime.TextAlign = "MiddleCenter"
+    $lblTime.Size = New-Object System.Drawing.Size(300, 22); $lblTime.Location = New-Object System.Drawing.Point(20, 358)
+    $script:pairLblTime = $lblTime
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = T "Scan with the Hermes app. One use, expires in 5 minutes. Click the QR code to copy the link." "用 Hermes 应用扫描。仅可使用一次，5 分钟后失效。点击二维码可复制链接。"
+    $lblHint.AutoSize = $false; $lblHint.TextAlign = "TopCenter"
+    $lblHint.Size = New-Object System.Drawing.Size(300, 40); $lblHint.Location = New-Object System.Drawing.Point(20, 384)
+    $f.Controls.AddRange(@($pb, $lblCode, $lblTime, $lblHint))
+    $pb.add_Click({
+        if (Set-ClipText $script:pairLink) { $toast.Show(2000, "Hermes relay", (T "Copied" "已复制"), "Info") }
+        else { $toast.Show(3000, "Hermes relay", (T "Could not copy. The link is in the QR code." "复制失败，链接已在二维码中。"), "Warning") }
+    })
+    $script:pairTm = New-Object System.Windows.Forms.Timer; $script:pairTm.Interval = 1000
+    $script:pairTm.add_Tick({
+        $left = [int][Math]::Ceiling(($script:pairEnd - [DateTime]::UtcNow).TotalSeconds)
+        if ($left -le 0) {
+            $script:pairLblTime.Text = T "Expired. Open the window again for a new code." "已过期，请重新打开窗口获取新码。"
+            $script:pairPb.Enabled = $false; $script:pairTm.Stop()
+        } else {
+            $script:pairLblTime.Text = (T "Expires in" "剩余") + " " + ("{0}:{1:00}" -f [int][Math]::Floor($left / 60), ($left % 60))
+        }
+    })
+    $script:pairTm.Start()
+    $f.add_FormClosed({
+        $script:pairTm.Stop(); $script:pairTm.Dispose()
+        try { Relay-Api "POST" "/pair/cancel" @{ code = $script:pairCode } | Out-Null } catch {}
+        $script:pairForm = $null
+    })
+    $script:pairForm = $f
+    $f.Show()
+}
+function Refresh-DeviceList {
+    $lv = $script:devList
+    if (-not $lv) { return }
+    $lv.Items.Clear()
+    try { $r = Relay-Api "GET" "/pair/devices" } catch { return }
+    foreach ($d in @($r.devices)) {
+        $it = New-Object System.Windows.Forms.ListViewItem([string]$d.name)
+        [void]$it.SubItems.Add([string]$d.platform); [void]$it.SubItems.Add([string]$d.paired_at); [void]$it.SubItems.Add([string]$d.last_seen)
+        $it.Tag = [string]$d.id
+        [void]$lv.Items.Add($it)
+    }
+}
+function Show-PairedDevices {
+    if ($script:devForm -and -not $script:devForm.IsDisposed) { $script:devForm.Activate(); Refresh-DeviceList; return }
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = T "Paired devices" "已配对设备"
+    $f.FormBorderStyle = "FixedDialog"; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $f.ShowInTaskbar = $false; $f.TopMost = $true; $f.StartPosition = "CenterScreen"
+    $f.ClientSize = New-Object System.Drawing.Size(560, 320)
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
+    $lv.Location = New-Object System.Drawing.Point(12, 12); $lv.Size = New-Object System.Drawing.Size(536, 250)
+    [void]$lv.Columns.Add((T "Name" "名称"), 180); [void]$lv.Columns.Add((T "Platform" "平台"), 80)
+    [void]$lv.Columns.Add((T "Paired (UTC)" "配对时间 (UTC)"), 140); [void]$lv.Columns.Add((T "Last seen (UTC)" "最后在线 (UTC)"), 120)
+    $btnRefresh = New-Object System.Windows.Forms.Button
+    $btnRefresh.Text = T "Refresh" "刷新"; $btnRefresh.Location = New-Object System.Drawing.Point(12, 275); $btnRefresh.Size = New-Object System.Drawing.Size(100, 30)
+    $btnRevoke = New-Object System.Windows.Forms.Button
+    $btnRevoke.Text = T "Revoke" "撤销"; $btnRevoke.Location = New-Object System.Drawing.Point(448, 275); $btnRevoke.Size = New-Object System.Drawing.Size(100, 30)
+    $script:devList = $lv; $script:devForm = $f
+    $f.Controls.AddRange(@($lv, $btnRefresh, $btnRevoke))
+    $btnRefresh.add_Click({ Refresh-DeviceList })
+    $btnRevoke.add_Click({
+        $sel = $script:devList.SelectedItems
+        if ($sel.Count -eq 0) { return }
+        $id = [string]$sel[0].Tag; $name = [string]$sel[0].Text
+        $ans = [System.Windows.Forms.MessageBox]::Show((T "Revoke '$name'? It will be disconnected and must pair again." "撤销“$name”？它将被断开，需要重新配对。"), "Hermes relay", "YesNo", "Question")
+        if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        try {
+            Relay-Api "POST" "/pair/devices/revoke" @{ id = $id } | Out-Null
+            $toast.Show(3000, "Hermes relay", (T "Device revoked" "设备已撤销"), "Info")
+        } catch { $toast.Show(4000, "Hermes relay", (T "Could not revoke: the relay is not running." "撤销失败：中继未运行。"), "Warning") }
+        Refresh-DeviceList
+    })
+    $f.add_FormClosed({ $script:devForm = $null; $script:devList = $null })
+    Refresh-DeviceList
+    $f.Show()
+}
+
 $tray = New-Object System.Windows.Forms.NotifyIcon
 # Notifications are real Windows toasts under our own app id, so the top-left icon is the current Hermes icon
 # (hermes-tray.png), not the host process / a cached old tray icon. Falls back to the classic balloon on any error.
@@ -421,8 +531,8 @@ $menu.Items.Add((T "Restart gateway" "重启 Gateway")).add_Click({
     Restart-Gateway; $script:lastGw = Get-Date; $script:next = 8
 })
 $menu.Items.Add((T "Open log" "打开日志")).add_Click({ if (Test-Path $Log) { Start-Process notepad.exe $Log } })
-$menu.Items.Add((T "Show pairing QR code" "显示配对二维码")).add_Click({
-    Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "`"$Install`"", "-PairOnly", "-NoAdb" -WindowStyle Hidden })
+$menu.Items.Add((T "Show pairing QR code" "显示配对二维码")).add_Click({ Show-PairWindow })
+$menu.Items.Add((T "Paired devices" "已配对设备")).add_Click({ Show-PairedDevices })
 $menu.Items.Add((T "Check for updates" "检查更新")).add_Click({
     $res = Join-Path $Launch "update-result.txt"
     Remove-Item $res -Force -ErrorAction SilentlyContinue

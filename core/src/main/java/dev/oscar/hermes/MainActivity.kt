@@ -2,6 +2,7 @@ package dev.oscar.hermes
 
 import org.json.JSONObject
 import kotlinx.coroutines.launch
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -113,19 +114,24 @@ class MainActivity : ComponentActivity() {
     }
     fun scanPairCode() = scanLauncher.launch(android.content.Intent(this, ScanActivity::class.java))
 
-    /** hermes://pair?url=&lan=&key= from the PC installer: save the connection and connect. */
+    /** hermes://pair?v=2&... (the PC tray's QR code, or adb): claims the code, then saves the host or asks the user. */
     private fun handlePair(intent: android.content.Intent?) {
         val u = intent?.data ?: return
         if (u.scheme != "hermes" || u.host != "pair") return
-        val url = u.getQueryParameter("url").orEmpty(); val key = u.getQueryParameter("key").orEmpty()
-        if (url.isBlank() || key.isBlank()) return
-        vm.c.conn.notice = null
-        if (vm.c.conn.requestPair(url, u.getQueryParameter("lan").orEmpty(), key)) {   // else PairConfirm asks first
-            val merged = vm.c.conn.notice == "host_pair_auto_merged"
-            vm.c.conn.notice = null
-            android.widget.Toast.makeText(this, getString(if (merged) R.string.host_pair_auto_merged else R.string.paired), android.widget.Toast.LENGTH_LONG).show()
-        }
         setIntent(android.content.Intent())   // don't re-apply on rotation
+        val conn = vm.c.conn
+        conn.notice = null
+        lifecycleScope.launch {
+            val err = conn.pairFromLink(u.toString())
+            val msg = when {
+                err != null -> conn.s(err)
+                conn.notice == "host_pair_auto_merged" -> getString(R.string.host_pair_auto_merged)
+                conn.pendingPair != null -> null          // the pair dialog asks next
+                else -> getString(R.string.paired)
+            }
+            conn.notice = null
+            msg?.let { android.widget.Toast.makeText(this@MainActivity, it, android.widget.Toast.LENGTH_LONG).show() }
+        }
     }
 
     override fun onStart() { super.onStart(); Notify.visible = true; vm.c.seen(); vm.c.conn.onForeground() }

@@ -39,7 +39,7 @@ class ScreenController(val hub: ChatController) {
     suspend fun pollElevate() {
         while (true) {
             val list = runCatching {
-                withContext(Dispatchers.IO) { hub.relayCall("GET", "/elevate/pending") }?.let { org.json.JSONArray(it) }
+                withContext(Dispatchers.IO) { hub.relayFor(hub.activeHostId()).call("GET", "/elevate/pending") }?.let { org.json.JSONArray(it) }
             }.getOrNull()
             elevate = if (list == null) emptyList() else List(list.length()) { list.getJSONObject(it) }
             kotlinx.coroutines.delay(if (platform.visible) 3000L else 20_000L)     // background: poll rarely
@@ -47,11 +47,11 @@ class ScreenController(val hub: ChatController) {
     }
 
     fun decideElevate(id: String, ok: Boolean) = scope.launch {
-        runCatching { withContext(Dispatchers.IO) { hub.relayCall("POST", "/elevate/" + (if (ok) "approve/" else "deny/") + id) } }
+        runCatching { withContext(Dispatchers.IO) { hub.relayFor(hub.activeHostId()).call("POST", "/elevate/" + (if (ok) "approve/" else "deny/") + id) } }
         elevate = elevate.filter { it.optString("id") != id }
     }
 
-    /** PC virtual screens: null = unknown/old relay, "none" = driver not installed, else "ok".
+    /** PC virtual screens: null = unknown, "none" = driver not installed, else "ok".
      *  Agent screen and screen-off are independent switches. */
     var vdMode by mutableStateOf<String?>(null)
     var vdAgent by mutableStateOf(false)
@@ -146,7 +146,7 @@ class ScreenController(val hub: ChatController) {
                     .newCall(okhttp3.Request.Builder().url(url).header("Authorization", "Bearer $key")
                         .post(JSONObject().put("keys", combo).toString().toRequestBody("application/json".toMediaType())).build()).execute().use { r ->
                         val o = runCatching { JSONObject(r.body!!.string()) }.getOrDefault(JSONObject())
-                        if (r.code == 404) "relay too old (no /pc/keys)" else if (o.optBoolean("ok")) "" else o.optString("error", "HTTP ${r.code}")
+                        if (o.optBoolean("ok")) "" else o.optString("error", "HTTP ${r.code}")
                     }
             }
             hub.status = if (msg.isBlank()) "⌨ $combo" else msg

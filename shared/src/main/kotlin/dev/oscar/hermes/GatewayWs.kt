@@ -23,6 +23,8 @@ class GatewayWs(
     private val onEvent: (type: String, sessionId: String, payload: JSONObject) -> Unit,
     private val onServerRequest: (id: String, method: String, params: JSONObject) -> Unit,
     private val onClosed: (String?) -> Unit,
+    /** The relay refused the key: HTTP 401 on connect, or a close with code 4401 (device token revoked). */
+    private val onRefused: (() -> Unit)? = null,
     private val logger: Logger = Logger.default,
 ) {
     private val url: String = run {
@@ -46,6 +48,7 @@ class GatewayWs(
             override fun onOpen(webSocket: WebSocket, response: Response) { open = true; ready.complete(Unit) }
             override fun onMessage(webSocket: WebSocket, text: String) { text.lineSequence().filter { it.isNotBlank() }.forEach(::handle) }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (response?.code == 401) onRefused?.invoke()
                 val why = when (response?.code) {
                     401 -> "Wrong API key for the relay"
                     503 -> "Hermes gateway isn't running on the PC"
@@ -54,7 +57,7 @@ class GatewayWs(
                 }
                 fail(why); if (!ready.isCompleted) ready.completeExceptionally(ApiException(why, response == null))
             }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { fail(null) }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { if (code == 4401) onRefused?.invoke(); fail(null) }
         })
         withTimeout(15_000) { ready.await() }
         call("client.capabilities", JSONObject().put("server_requests", true), timeoutMs = 10_000)

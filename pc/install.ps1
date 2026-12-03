@@ -2,7 +2,7 @@
   Hermes relay: one-click PC setup.
 
     install.cmd               install / repair everything, then pair the phone
-    install.cmd -PairOnly     only show the pairing page / pair a USB-connected phone again
+    install.cmd -PairOnly     only pair: a new one-time code from the running relay (USB phone or QR page)
     install.cmd -NoAdb        don't use adb even if a phone is connected (always show the QR page)
     install.cmd -User 10      pair the app of Android user 10 (default 0; warns if the app is in other users too)
     install.cmd -Profiles default,work   install the skills only into these profiles (no questions asked)
@@ -23,9 +23,10 @@
        (hidden / redirected), every profile gets both skills. The choice is not remembered. "default" = the root profile.
        If the profile sync daemon is installed (profile-sync\sync_engine.py), nothing is asked: SKILL.md goes to the default
        profile only (the shared layer all profiles read), copies that would shadow it are moved to profile-sync\backups.
-    6. Pairs the phone: over USB/adb if a phone is connected (installs the app and pairs it, no typing), otherwise
-       opens a page with two QR codes (download the app, then pair). Also copies the key to the clipboard.
-  The key is never printed.
+    6. Pairs the phone: asks the running relay (loopback POST /pair/new) for a one-time code. Over USB/adb if a phone
+       is connected (installs the app and pairs it, no typing), otherwise opens a page with two QR codes (download the
+       app, then pair). The code is valid 5 minutes; re-run to get a new one.
+  No API key is printed or copied. Phones pair with per-device tokens only (see pc/pair_protocol.md).
 #>
 param([switch]$Uninstall, [switch]$PairOnly, [switch]$NoAdb, [string]$Apk = "", [string[]]$Profiles = @(), [switch]$AllProfiles, [int]$User = 0)
 $ErrorActionPreference = "Stop"
@@ -62,6 +63,14 @@ function Stop-Relay {
     Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" |
         Where-Object { $_.CommandLine -like "*hermes-phone-relay.py*" -and $_.ProcessId -ne $PID } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+function Wait-Relay {
+    for ($i = 0; $i -lt 40; $i++) {
+        try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2).status -eq "ok") { return $true } } catch {}
+        Start-Sleep 1
+    }
+    return $false
 }
 
 function Profile-Dirs {
@@ -292,8 +301,8 @@ if (-not $PairOnly) {
     }
     if ($up) { Ok "relay answering on :$Port" } else { Warn "relay not answering yet: see $Launch\phone-relay.log" }
     try {
-        $r = Invoke-WebRequest "http://127.0.0.1:$Port/api/sessions?profile=default&limit=1" -Headers @{ Authorization = "Bearer $key" } -UseBasicParsing -TimeoutSec 60
-        Ok "gateway reachable through the relay (HTTP $($r.StatusCode))"
+        if ((Invoke-RestMethod "http://127.0.0.1:$Port/gateway/check" -TimeoutSec 60).ok -eq $true) { Ok "gateway reachable through the relay" }
+        else { Warn "relay is up but the Hermes gateway didn't answer: run 'hermes gateway ensure' and re-run this installer" }
     } catch { Warn "relay is up but the Hermes gateway didn't answer: run 'hermes gateway ensure' and re-run this installer" }
     # Inbound rule for the phone (Wi-Fi/LAN/Tailscale); Private+Domain only, so public networks stay closed.
     try {
@@ -363,7 +372,7 @@ if (-not $PairOnly) {
     Copy-Item (Join-Path $Here "vdisplay\sudovda") $Launch -Recurse -Force   # on-demand agent + screen-off monitors
     # phone-approved elevation (task + whitelist are set up on demand with install-elevate.ps1)
     foreach ($f in "hermes-elevate.py", "install-elevate.ps1") { Copy-Item (Join-Path $Here "elevate\$f") $Launch -Force }
-    Copy-Item (Join-Path $Here "install.ps1") $Launch -Force      # the tray's "Show pairing QR code" runs it with -PairOnly
+    Copy-Item (Join-Path $Here "install.ps1") $Launch -Force      # re-pair later: install.cmd -PairOnly (from the launchers folder)
     # The tray now runs as administrator via its own scheduled task; drop the old HKCU Run entry and the
     # Hermes_PhoneRelay keep-alive task so the tray is the single owner of the relay (no double start).
     Unregister-ScheduledTask -TaskName $Task -Confirm:$false -ErrorAction SilentlyContinue
@@ -391,18 +400,20 @@ if (-not $PairOnly) {
         }
     }
 } else {
-    $key = Get-Key; if (-not $key) { throw "No API_SERVER_KEY yet: run install.cmd without -PairOnly first." }
+    # -PairOnly: the relay must already be answering (the tray runs it; a full install starts it in step 3)
+    if (-not (Wait-Relay)) { throw "The phone relay is not answering on :${Port}: start the Hermes tray app (or run install.cmd) first." }
     $script:ApkUrl = "https://github.com/$Repo/releases/latest"
 }
 
 # ---------------------------------------------------------------- 6. pair the phone
 Step "Pair the phone"
-$url = if ($ts) { "http://${ts}:$Port" } elseif ($lan) { "http://${lan}:$Port" } else { throw "No Tailscale or LAN address found." }
-$lanUrl = if ($lan -and $ts) { "http://${lan}:$Port" } else { "" }
-$pair = "hermes://pair?url=" + [uri]::EscapeDataString($url) + "&lan=" + [uri]::EscapeDataString($lanUrl) + "&key=" + $key
-try { Set-Clipboard -Value $key; $clip = $true } catch { $clip = $false }   # no clipboard in non-interactive sessions
-Ok "server address: $url$(if ($lanUrl) { "   (Wi-Fi fallback: $lanUrl)" })"
-if ($clip) { Ok "API key copied to the clipboard (not shown)" } else { Warn "no clipboard available; the API key is in the Hermes .env (API_SERVER_KEY)" }
+# A one-time code from the running relay (loopback only). The API key takes no part in pairing.
+try { $j = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/pair/new" -TimeoutSec 15 }
+catch { throw "Could not create a pairing code: the relay is not answering on :${Port}." }
+if (-not $j.link) { throw "The relay returned no pairing link ($($j.qr_error))." }
+$pair = [string]$j.link
+Ok "one-time pairing code created (valid $([int]($j.expires_in / 60)) min)"
+Ok "relay addresses: $(@($j.host.addresses) -join ', ')"
 
 $ErrorActionPreference = "Continue"
 $adbExe = Find-Adb
@@ -443,6 +454,6 @@ if ($dev) {
     $page = Join-Path $Launch "hermes-android-pair.html"
     & $Py -I -c "import sys; sys.path.insert(0, r'$PyLib'); sys.argv = ['pair_page.py', r'$page', r'$script:ApkUrl', r'$pair']; exec(open(r'$(Join-Path $Launch 'pair_page.py')', encoding='utf-8').read())"
     if (Test-Path $page) { Start-Process $page; Ok "pairing page opened ($page)" }
-    else { Warn "couldn't build the QR page. In the app: Settings → server $url, paste the key from the clipboard." }
+    else { Warn "couldn't build the QR page: run install.cmd -PairOnly again (or the tray's Show pairing QR code)." }
 }
 Write-Host "`nDone. 完成。" -ForegroundColor Green

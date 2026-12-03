@@ -110,7 +110,7 @@ class HostConnection(private val ctl: ConnectionController, val hostId: String) 
     /** API client for this host (its active address, its own key). */
     fun api(prof: String = ownProfile()): ApiClient {
         val key = apiKey().ifBlank { throw ApiException(ctl.s(Str.err_set_key)) }
-        return ApiClient(baseUrl(), prof, key)
+        return ApiClient(baseUrl(), prof, key, onRefused = { ctl.keyRefused(hostId) })
     }
 
     // ---------- profiles ----------
@@ -281,11 +281,12 @@ class HostConnection(private val ctl: ConnectionController, val hostId: String) 
             val h = host ?: throw ApiException(ctl.s(Str.srv_none))
             if (h.addresses.isEmpty()) throw ApiException(ctl.s(Str.srv_none))
             val key = h.apiKey.ifBlank { throw ApiException(ctl.s(Str.no_key_set)) }
+            if (h.revoked) throw ApiException(ctl.s(Str.host_revoked))
             gwLock.withLock { gws.remove(prof) }?.close()
             ctl.chatsOf(hostId).filter { it.profile == prof }.forEach { it.liveId = null }
             val epoch0 = synchronized(gwMonitor) { closeEpoch }
             lateinit var g: GatewayWs
-            g = GatewayWs(baseUrl(), prof, key,
+            g = GatewayWs(baseUrl(), prof, key, onRefused = { ctl.keyRefused(hostId) },
                 onEvent = { t, sid, p -> scope.launch(main) { hub.engine.onEvent(hostId, prof, t, sid, p) } },
                 onServerRequest = { id, m, p -> scope.launch(main) { hub.msg.onServerRequest(g, id, m, p) } },
                 onClosed = { why -> scope.launch(main) {
@@ -296,7 +297,7 @@ class HostConnection(private val ctl: ConnectionController, val hostId: String) 
                         if (c.streaming) { c.dropped = true; c.status = ctl.s(Str.reconnecting) }
                     }
                     if (hub.isOnScreen(hostId, prof) && isActive() && hub.cur.streaming) why?.let { hub.error = it; hub.offline = true }
-                    scheduleReconnect(prof)
+                    if (ctl.registry.host(hostId)?.revoked != true) scheduleReconnect(prof)   // revoked: no reconnect loop
                 } }, logger = { tag, msg -> platform.log(tag, msg) })
             try { withTimeout(CONNECT_MS) { withContext(Dispatchers.IO) { g.connect() } } }
             catch (e: Throwable) { g.close(); throw e }     // never leave a half-open socket behind

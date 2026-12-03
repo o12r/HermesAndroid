@@ -41,7 +41,7 @@ phone app ──HTTP/WS :8643 (Bearer API_SERVER_KEY)──> hermes-phone-relay.
 1. **Is the relay up?** `curl http://127.0.0.1:8643/health`. If not: `Start-ScheduledTask HermesAndroidTray` (the admin tray owns and restarts the relay), wait 10 s, and check again. Still down: read the end of `phone-relay.log`.
 2. **Is the gateway up?** `hermes gateway status`. If the relay returns 503 or the WebSocket closes at once, run `hermes gateway ensure`.
 3. **Can the phone reach the PC?** Check `tailscale status` (both devices online), or that both are on the same Wi-Fi with the LAN address set in the app. Test from the PC on the Tailscale address: `curl http://<tailscale-ip>:8643/health`.
-4. **Auth:** `curl -H "Authorization: Bearer $KEY" "http://127.0.0.1:8643/api/sessions?profile=default&limit=1"` should return 200. A 401 means the app's key differs from the default `.env` key. Re-pair with `pc\install.cmd -PairOnly`.
+4. **Auth:** the phone's device token is checked by the relay; a 401 means the phone was revoked or never paired. Re-pair from the tray (*Show pairing QR code*) or `install.cmd -PairOnly`. Relay and gateway check: `curl http://127.0.0.1:8643/gateway/check` should return `{"ok": true}`.
 5. **A profile fails, the others work:** that profile's `.env` lacks `API_SERVER_KEY`, or the profile folder name differs from what the app shows. The app reads `profiles.list`, so pull down to refresh.
 6. **App-side logs:** `adb logcat -s HermesRpc`. It logs only RPC method names and error reasons, never message content.
 

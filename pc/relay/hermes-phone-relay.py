@@ -2,19 +2,20 @@
 
 The gateway's /api/ws listens on loopback only and needs a single-use ticket that only a local
 process can mint (`hermes gateway attach`). This relay:
-  * listens on RELAY_HOST:RELAY_PORT (all addresses, :8643; Bearer API key required),
-  * authenticates the phone with the same API_SERVER_KEY as the api_server (Bearer header),
+  * listens on RELAY_HOST:RELAY_PORT (all addresses, :8643; a paired device's token required),
+  * authenticates the phone only with a per-device token (hdt_...) from pairing
+    (POST /pair/claim with a one-time code; see pair_protocol.md),
   * mints a fresh ticket for the requested profile and pipes frames both ways, unmodified.
 Run with the Hermes venv python. Never logs keys or tickets.
 """
-import asyncio, ctypes, hmac, json, logging, os, re, socket, subprocess, sys, tempfile, threading, time
+import asyncio, base64, ctypes, hashlib, hmac, io, json, logging, os, re, secrets, shutil, socket, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from aiohttp import web, ClientSession, WSMsgType
 
 HERMES_HOME = Path(os.environ.get("LOCALAPPDATA", "")) / "hermes"
-HOST = os.environ.get("RELAY_HOST", "0.0.0.0")  # all addresses: Tailscale + LAN (API key required)
+HOST = os.environ.get("RELAY_HOST", "0.0.0.0")  # all addresses: Tailscale + LAN (device token required)
 PORT = int(os.environ.get("RELAY_PORT", "8643"))
 HERMES = str(HERMES_HOME / "bin" / "hermes.exe")
 LOG = Path(os.environ.get("RELAY_LOG") or HERMES_HOME / "launchers" / "phone-relay.log")
@@ -22,16 +23,6 @@ logging.basicConfig(filename=LOG, level=logging.INFO, format="%(asctime)s %(leve
 log = logging.getLogger("relay")
 
 
-def api_key() -> str:
-    if os.environ.get("RELAY_API_KEY"):   # test instances
-        return os.environ["RELAY_API_KEY"]
-    for line in (HERMES_HOME / ".env").read_text(encoding="utf-8").splitlines():
-        if line.startswith("API_SERVER_KEY="):
-            return line.split("=", 1)[1].strip()
-    raise SystemExit("API_SERVER_KEY missing from default .env")
-
-
-KEY = api_key()
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window for hermes.exe children
 
 
@@ -136,8 +127,7 @@ _FWD_HEADERS = ("content-type", "accept")
 
 async def http_proxy(req: web.Request):
     """Forward /api/* to the gateway's native HTTP API (the desktop app's sessions/messages routes)."""
-    auth = req.headers.get("Authorization", "")
-    if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), KEY)):
+    if not _authed(req):
         return web.json_response({"error": "unauthorized"}, status=401)
     profile = req.query.get("profile", "default")
     if not profile_ok(profile):
@@ -167,8 +157,7 @@ UPDATES = HERMES_HOME / "launchers" / "app-updates"
 
 async def app_files(req: web.Request):
     """In-app updates/hotfix for any android-dev app: launchers/app-updates/<app>/{latest.json,hotfix.json,app.apk}."""
-    auth = req.headers.get("Authorization", "")
-    if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), KEY)):
+    if not _authed(req):
         return web.json_response({"error": "unauthorized"}, status=401)
     app_id, what = req.match_info["app"], req.match_info["what"]
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", app_id):
@@ -186,8 +175,7 @@ async def app_files(req: web.Request):
 
 async def fs_op(req: web.Request):
     """POST /fs/stat|mkdir {"path": "C:\\..."}: lets the phone check / create a project folder. Absolute paths only."""
-    auth = req.headers.get("Authorization", "")
-    if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), KEY)):
+    if not _authed(req):
         return web.json_response({"error": "unauthorized"}, status=401)
     try:
         body = await req.json()
@@ -385,8 +373,7 @@ def _fs_delete(p: Path, keep: list):
 
 
 def _fs_auth(req: web.Request) -> bool:
-    auth = req.headers.get("Authorization", "")
-    return auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), KEY)
+    return _authed(req)
 
 
 async def fs_download(req: web.Request):
@@ -679,8 +666,7 @@ def root_session(sid, home):
 
 
 def _authed(req):
-    auth = req.headers.get("Authorization", "")
-    return auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), KEY)
+    return _auth_id(req) is not None
 
 
 def _outbox_files():
@@ -2009,7 +1995,7 @@ async def _watchdog(app):
 # ---- dashboard passthrough (GET /dash/<allow-listed path>) ----------------------------------------------------------
 # The Hermes dashboard (REST: skills, memory, toolsets, plugins, usage) binds 127.0.0.1 only. On loopback it has no login page but
 # every /api call needs the X-Hermes-Session-Token header. The relay owns a dedicated instance (DASH_PORT) started with a fixed token
-# kept in launchers/dashboard.token; the phone never sees that token, it only presents the relay API key.
+# kept in launchers/dashboard.token; the phone never sees that token, it only presents its device token.
 DASH_PORT = int(os.environ.get("RELAY_DASH_PORT", "9120"))
 DASH_TOKEN_FILE = HERMES_HOME / "launchers" / "dashboard.token"
 DASH_READ_ONLY = {"status", "skills", "memory", "tools/toolsets", "dashboard/plugins", "analytics/usage",
@@ -2382,8 +2368,8 @@ async def health(_req):
 
 
 async def ws_handler(req: web.Request):
-    auth = req.headers.get("Authorization", "")
-    if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), KEY)):
+    dev = _auth_id(req)
+    if dev is None:
         return web.json_response({"error": "unauthorized"}, status=401)
     profile = req.query.get("profile", "default")
     if not profile_ok(profile):
@@ -2401,6 +2387,7 @@ async def ws_handler(req: web.Request):
 
         phone = web.WebSocketResponse(heartbeat=25, max_msg_size=0)
         await phone.prepare(req)
+        _dev_track(dev, phone, True)
         log.info("phone connected profile=%s from %s (open=%d)", profile, req.remote, _WS_COUNT)
         try:
             async with ClientSession() as s:
@@ -2435,6 +2422,7 @@ async def ws_handler(req: web.Request):
                     await asyncio.gather(*tasks, return_exceptions=True)
                     await asyncio.shield(up.close())
         finally:
+            _dev_track(dev, phone, False)
             await phone.close()
             log.info("phone disconnected profile=%s", profile)
         return phone
@@ -3049,6 +3037,322 @@ def _admin_routes(app):
 
 
 
+# ---------------------------------------------------------------- pairing: one-time codes -> per-device tokens
+# A phone claims a short-lived, single-use code (POST /pair/claim: no auth, the code is the credential, rate limited)
+# and gets its own token (hdt_...). Tokens are stored only as SHA-256 hashes in paired-devices.json (next to the other
+# relay state). The relay accepts no other credential. /pair/new, /pair/cancel, /pair/devices* and /gateway/check
+# answer only to this PC (loopback): the tray and the installer call them. Protocol: pair_protocol.md.
+PAIR_FILE = Path(os.environ.get("RELAY_PAIR_FILE") or HERMES_HOME / "launchers" / "paired-devices.json")
+PAIR_TTL = 300                 # seconds a pairing code stays valid
+PAIR_MAX_PENDING = 5           # open codes at once (the oldest is dropped)
+CLAIM_WINDOW = 600             # seconds over which failed claims are counted
+CLAIM_MAX_FAILS = 10           # failed claims from one client IP per window -> 429
+CLAIM_MAX_FAILS_ALL = 60       # failed claims from all clients per window -> 429
+_PAIR_LOCK = threading.Lock()
+_PAIR_PENDING = []             # [{"hash": sha256 of the normalised code, "exp": epoch}]
+_PAIR_FAILS = {}               # client ip ("*" = all clients) -> [epoch of each failed claim]
+_PAIR_STATE = None             # {"host_id", "devices": [{id, name, platform, paired_at, last_seen, token_hash}]}
+_PAIR_SEEN_SAVED = {}          # device id -> epoch of its last last_seen write (throttled to once a minute)
+_DEV_SOCKS = {}                # device id -> open phone WebSockets (closed on revoke)
+_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"   # no 0, O, 1, I
+
+
+def _sha(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def _iso(ts: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clean_label(v, default: str, limit: int = 64) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f]", "", str(v or "")).strip()[:limit]
+    return s or default
+
+
+def _pair_save() -> None:
+    tmp = PAIR_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_PAIR_STATE, indent=1), encoding="utf-8")
+    os.replace(tmp, PAIR_FILE)
+
+
+def _pair_load() -> dict:
+    global _PAIR_STATE
+    if _PAIR_STATE is None:
+        try:
+            st = json.loads(PAIR_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            st = {}
+        st.setdefault("devices", [])
+        fresh = not st.get("host_id")
+        if fresh:
+            st["host_id"] = secrets.token_hex(16)     # stable per PC: a phone keeps one host across address changes
+        _PAIR_STATE = st
+        if fresh:
+            _pair_save()
+    return _PAIR_STATE
+
+
+def _auth_id(req):
+    """The paired device a request comes from (its id), or None = refused. Only per-device tokens (hdt_...) pass.
+    Compares in constant time against every stored token hash (no early exit)."""
+    auth = req.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    tok = auth[7:].strip()
+    if not tok.startswith("hdt_"):
+        return None
+    h = _sha(tok).encode("ascii")
+    hit = None
+    for d in _pair_load()["devices"]:
+        if hmac.compare_digest(str(d.get("token_hash", "")).encode("ascii", "replace"), h):
+            hit = d
+    if hit is None:
+        return None
+    _pair_seen(hit)
+    return hit["id"]
+
+
+def _pair_seen(dev: dict) -> None:
+    now = time.time()
+    dev["last_seen"] = _iso(now)
+    if now - _PAIR_SEEN_SAVED.get(dev["id"], 0) >= 60:
+        _PAIR_SEEN_SAVED[dev["id"]] = now
+        try:
+            _pair_save()
+        except OSError:
+            log.warning("could not write %s", PAIR_FILE.name)
+
+
+def _dev_track(dev, ws, on: bool) -> None:
+    if not dev:
+        return
+    if on:
+        _DEV_SOCKS.setdefault(dev, set()).add(ws)
+    else:
+        s = _DEV_SOCKS.get(dev)
+        if s is not None:
+            s.discard(ws)
+            if not s:
+                _DEV_SOCKS.pop(dev, None)
+
+
+def _code_norm(c) -> str:
+    return re.sub(r"[\s-]", "", str(c or "")).upper()
+
+
+def _code_new() -> str:
+    raw = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(8))
+    return raw[:4] + "-" + raw[4:]
+
+
+def _pair_prune(now: float) -> None:
+    _PAIR_PENDING[:] = [p for p in _PAIR_PENDING if p["exp"] > now]
+
+
+def _tailscale_ips() -> list:
+    exe = shutil.which("tailscale") or os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Tailscale", "tailscale.exe")
+    try:
+        r = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
+        return [x.strip() for x in r.stdout.splitlines() if x.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _pair_addresses() -> list:
+    """Every URL a phone can use for this PC, best first: Tailscale, then LAN (hotspot included), then the host name."""
+    import ipaddress
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    ts = []
+    for ip in _tailscale_ips():
+        try:
+            if ipaddress.ip_address(ip) in cgnat and ip not in ts:
+                ts.append(ip)
+        except ValueError:
+            pass
+    out = [f"http://{ip}:{PORT}" for ip in ts + _lan_ips()]
+    out.append(f"http://{socket.gethostname()}:{PORT}")
+    seen = []
+    for a in out:
+        if a not in seen:
+            seen.append(a)
+    return seen
+
+
+def _pair_link(code: str, host_id: str, host_name: str, addrs: list) -> str:
+    q = [("v", "2"), ("code", code), ("host", host_id), ("name", host_name)] + [("addr", a) for a in addrs]
+    return "hermes://pair?" + urlencode(q)
+
+
+def _qr_png_b64(data: str):
+    """QR as base64 PNG via segno (pure Python, shipped in launchers\\pylib). Returns (png_b64, None) or (None, reason)."""
+    try:
+        pyl = str(HERMES_HOME / "launchers" / "pylib")
+        if pyl not in sys.path:
+            sys.path.append(pyl)
+        import segno
+        buf = io.BytesIO()
+        segno.make(data, error="m").save(buf, kind="png", scale=6, border=2, dark="#000", light="#fff")
+        return base64.b64encode(buf.getvalue()).decode("ascii"), None
+    except Exception as e:
+        return None, f"qr unavailable: {e}"
+
+
+async def _json_body(req) -> dict:
+    try:
+        b = await req.json()
+    except Exception:
+        return {}
+    return b if isinstance(b, dict) else {}
+
+
+def _local_only(req):
+    return None if _conn_kind(req.remote or "") == "local" else web.json_response({"error": "forbidden"}, status=403)
+
+
+async def pair_new(req: web.Request):
+    """POST /pair/new (this PC only): a fresh one-time code, its link, every address, and a QR PNG."""
+    deny = _local_only(req)
+    if deny is not None:
+        return deny
+    now = time.time()
+    code = _code_new()
+    with _PAIR_LOCK:
+        _pair_prune(now)
+        while len(_PAIR_PENDING) >= PAIR_MAX_PENDING:
+            _PAIR_PENDING.pop(0)
+        _PAIR_PENDING.append({"hash": _sha(_code_norm(code)), "exp": now + PAIR_TTL})
+    st = await _io(_pair_load)
+    host_name = socket.gethostname()
+    addrs = await _io(_pair_addresses)
+    link = _pair_link(code, st["host_id"], host_name, addrs)
+    qr, qr_err = await _io(_qr_png_b64, link)
+    return web.json_response({
+        "code": code, "expires_in": PAIR_TTL, "expires_at": _iso(now + PAIR_TTL),
+        "link": link, "qr_png": qr, "qr_error": qr_err,
+        "host": {"id": st["host_id"], "name": host_name, "addresses": addrs},
+    })
+
+
+async def pair_cancel(req: web.Request):
+    """POST /pair/cancel {code} (this PC only): withdraw an unclaimed code (the tray calls this when its window closes)."""
+    deny = _local_only(req)
+    if deny is not None:
+        return deny
+    body = await _json_body(req)
+    h = _sha(_code_norm(body.get("code"))).encode("ascii")
+    with _PAIR_LOCK:
+        before = len(_PAIR_PENDING)
+        _PAIR_PENDING[:] = [p for p in _PAIR_PENDING if not hmac.compare_digest(p["hash"].encode("ascii"), h)]
+        cancelled = len(_PAIR_PENDING) != before
+    return web.json_response({"ok": True, "cancelled": cancelled})
+
+
+def _claim_blocked(ip: str, now: float) -> bool:
+    for k in (ip, "*"):
+        _PAIR_FAILS[k] = [t for t in _PAIR_FAILS.get(k, []) if now - t < CLAIM_WINDOW]
+    if len(_PAIR_FAILS) > 1000:
+        _PAIR_FAILS.clear()
+    return len(_PAIR_FAILS.get(ip, [])) >= CLAIM_MAX_FAILS or len(_PAIR_FAILS.get("*", [])) >= CLAIM_MAX_FAILS_ALL
+
+
+def _claim_fail(ip: str, now: float) -> None:
+    for k in (ip, "*"):
+        _PAIR_FAILS.setdefault(k, []).append(now)
+
+
+async def pair_claim(req: web.Request):
+    """POST /pair/claim {code, device_name, platform} (no auth: the code is the credential) -> {token, device_id, host}.
+    Single use, expires after PAIR_TTL. Failed claims are rate limited per client IP (and overall)."""
+    ip = req.remote or "?"
+    now = time.time()
+    if _claim_blocked(ip, now):
+        return web.json_response({"error": "rate_limited"}, status=429, headers={"Retry-After": str(CLAIM_WINDOW)})
+    body = await _json_body(req)
+    code = _code_norm(body.get("code"))
+    name = _clean_label(body.get("device_name"), "Android")
+    platform = _clean_label(body.get("platform"), "android", 32).lower()
+    h = _sha(code).encode("ascii") if code else b""
+    with _PAIR_LOCK:
+        _pair_prune(now)
+        match = None
+        for p in _PAIR_PENDING:   # every entry is compared, no early exit
+            if code and hmac.compare_digest(p["hash"].encode("ascii"), h):
+                match = p
+        if match is None:
+            _claim_fail(ip, now)
+            return web.json_response({"error": "invalid_or_expired_code"}, status=401)
+        _PAIR_PENDING.remove(match)
+        token = "hdt_" + secrets.token_urlsafe(32)
+        dev = {"id": "d" + secrets.token_hex(4), "name": name, "platform": platform, "paired_at": _iso(now),
+               "last_seen": _iso(now), "token_hash": _sha(token)}
+        st = _pair_load()
+        st["devices"].append(dev)
+        _pair_save()
+    addrs = await _io(_pair_addresses)
+    log.info("paired device %s (%s) from %s", dev["id"], platform, ip)
+    return web.json_response({
+        "token": token, "device_id": dev["id"], "protocol": 2, "relay": "hermes-phone-relay",
+        "host": {"id": st["host_id"], "name": socket.gethostname(), "addresses": addrs},
+    })
+
+
+async def pair_devices(req: web.Request):
+    """GET /pair/devices (this PC only): paired devices, newest first. Never returns token hashes."""
+    deny = _local_only(req)
+    if deny is not None:
+        return deny
+    st = await _io(_pair_load)
+    devs = [{k: d.get(k) for k in ("id", "name", "platform", "paired_at", "last_seen")} for d in st["devices"]]
+    devs.sort(key=lambda d: d.get("paired_at") or "", reverse=True)
+    return web.json_response({"host": {"id": st["host_id"], "name": socket.gethostname()}, "devices": devs})
+
+
+async def pair_revoke(req: web.Request):
+    """POST /pair/devices/revoke {id} (this PC only): the token stops working at once; open sockets are closed."""
+    deny = _local_only(req)
+    if deny is not None:
+        return deny
+    body = await _json_body(req)
+    did = str(body.get("id") or "")
+    with _PAIR_LOCK:
+        st = _pair_load()
+        before = len(st["devices"])
+        st["devices"] = [d for d in st["devices"] if d.get("id") != did]
+        removed = len(st["devices"]) != before
+        if removed:
+            _pair_save()
+    closed = 0
+    if removed:
+        for ws in list(_DEV_SOCKS.pop(did, set())):
+            asyncio.ensure_future(ws.close(code=4401, message=b"revoked"))
+            closed += 1
+        log.info("revoked device %s (%d socket(s) closed)", did, closed)
+    return web.json_response({"ok": True, "revoked": removed, "sockets_closed": closed})
+
+
+async def gateway_check(req: web.Request):
+    """GET /gateway/check (this PC only): can the relay mint a gateway ticket? For the tray's gateway light."""
+    deny = _local_only(req)
+    if deny is not None:
+        return deny
+    try:
+        await TICKETS.ticket("default")
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)[:200]})
+    return web.json_response({"ok": True})
+
+
+def _pair_routes(app):
+    app.router.add_post("/pair/new", pair_new)
+    app.router.add_post("/pair/cancel", pair_cancel)
+    app.router.add_post("/pair/claim", pair_claim)
+    app.router.add_get("/pair/devices", pair_devices)
+    app.router.add_post("/pair/devices/revoke", pair_revoke)
+    app.router.add_get("/gateway/check", gateway_check)
+
+
 def main():
     global _IO_POOL
     from concurrent.futures import ThreadPoolExecutor
@@ -3095,6 +3399,7 @@ def main():
     app.router.add_get("/dash/{tail:.*}", dash_proxy)
     app.router.add_put("/dash/{tail:.*}", dash_write)
     _admin_routes(app)
+    _pair_routes(app)
     app.on_startup.append(_watchdog)
     app.on_startup.append(_push_start)
     import time
@@ -3144,6 +3449,7 @@ def main():
             app.router.add_get("/dash/{tail:.*}", dash_proxy)
             app.router.add_put("/dash/{tail:.*}", dash_write)
             _admin_routes(app)
+            _pair_routes(app)
             app.on_startup.append(_watchdog)
             app.on_startup.append(_push_start)
 

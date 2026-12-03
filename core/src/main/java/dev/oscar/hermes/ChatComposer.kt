@@ -151,7 +151,7 @@ fun RuntimeChips(vm: ChatViewModel, onOpenContextSettings: () -> Unit, onOpenMod
             }
         }
         val cfgMax = vm.c.proj.ctxSettings?.opt("context_length")?.toString()?.toDoubleOrNull()?.toLong() ?: 0L
-        LaunchedEffect(c.id == null) { if (c.id == null && vm.c.proj.ctxSettings == null && vm.c.store.hasKey) vm.c.proj.loadCtxSettings() }
+        LaunchedEffect(c.id == null) { if (c.id == null && vm.c.proj.ctxSettings == null && vm.c.store.paired) vm.c.proj.loadCtxSettings() }
         val usage = if (c.ctxMax <= 0 && c.ctxUsed <= 0 && c.id == null) (if (cfgMax > 0) "0/" + fmtTok(cfgMax) else "—")
             else if (c.ctxMax > 0) fmtTok(c.ctxUsed) + "/" + fmtTok(c.ctxMax)
             else if (c.ctxUsed > 0) fmtTok(c.ctxUsed) else stringResource(R.string.ctx_title)
