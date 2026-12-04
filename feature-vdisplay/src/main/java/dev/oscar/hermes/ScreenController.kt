@@ -57,6 +57,19 @@ class ScreenController(val hub: ChatController) {
     var vdAgent by mutableStateOf(false)
     var vdScreenOff by mutableStateOf(false)
     var vdScreenOffAvailable by mutableStateOf(true)
+    /** Current mode of this chat's agent screen (null = off/unknown) + the last mode-change error. */
+    var vdAgentMode by mutableStateOf<AgentScreenMode?>(null)
+    var vdModeError by mutableStateOf<String?>(null)
+
+    /** Change this chat's agent screen resolution / refresh rate (relay POST /vdisplay/mode). */
+    fun setAgentMode(mode: AgentScreenMode, hostId: String = hub.activeHostId()) = scope.launch {
+        vdBusy = true; vdModeError = null
+        try {
+            val sid = hub.cur.id ?: ""
+            val r = withContext(Dispatchers.IO) { hub.relayFor(hostId).setAgentScreenMode(sid, mode) }
+            if (r.ok) { vdAgentMode = r.mode ?: mode; r.warning?.let { hub.status = it } } else vdModeError = r.error ?: "error"
+        } catch (e: Exception) { vdModeError = e.message } finally { vdBusy = false }
+    }
     /** Monitors powered off by "screen dim" (light alternative to screen off; any PC input wakes them). */
     var vdDimmed by mutableStateOf(false)
     var vdBusy by mutableStateOf(false)
@@ -179,6 +192,7 @@ class ScreenController(val hub: ChatController) {
                     vdAgent = if (o.has("agent")) o.optBoolean("agent") else m == "extend"
                     vdScreenOff = if (o.has("screen_off")) o.optBoolean("screen_off") else m == "second-only"
                     if (o.has("user_screen_available")) vdScreenOffAvailable = o.optBoolean("user_screen_available")
+                    if (o.has("agent_mode")) vdAgentMode = AgentScreenMode.fromJson(o.optJSONObject("agent_mode"))
                     o.optJSONObject("agents")?.let { a -> vdAgents = a.keys().asSequence().toSet() }
                         ?: hub.cur.id?.let { id -> vdAgents = if (vdAgent) vdAgents + id else vdAgents - id }
                 }

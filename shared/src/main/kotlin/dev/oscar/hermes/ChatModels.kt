@@ -105,4 +105,8 @@ class Chat(val profile: String, id: String?, title: String?,
     var unread by mutableStateOf(false)
     /** Messages waiting for the running turn to finish; sent one by one, in order. */
     val queue = mutableStateListOf<String>()
+    /** Files picked for the next message of this chat; read and cleared when it is sent. */
+    val attachments = mutableStateListOf<Attachment>()
+    /** Last error of this chat (hub.error stays the global one). */
+    var error by mutableStateOf<String?>(null)
 }

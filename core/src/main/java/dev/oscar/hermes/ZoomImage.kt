@@ -76,12 +76,17 @@ import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import java.util.Date
 
+/** Settings > Appearance switch read by [ZoomImage]; false = follow phone rotation. */
+object ZoomPrefs { var forceLandscape by mutableStateOf(false) }
+
 /** Full-screen, static screenshot: pinch to zoom, drag to pan, tap ✕ to close. */
 @Composable
 fun ZoomImage(img: ImageBitmap, label: String, busy: Boolean, refresh: () -> Unit, close: () -> Unit) {
     // Forced landscape while the screenshot is maximised; restored on exit.
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    DisposableEffect(Unit) {
+    val force = ZoomPrefs.forceLandscape
+    DisposableEffect(force) {
+        if (!force) return@DisposableEffect onDispose { }
         var c = ctx; while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
         val act = c as? android.app.Activity
         val old = act?.requestedOrientation

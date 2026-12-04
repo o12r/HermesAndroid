@@ -11,6 +11,13 @@ topology. "screen off" and "agent screen" are fully independent: toggling one ne
   install-task                   only (re)register the elevated task HermesVDisplayGuard (one UAC prompt)
   on | off  (agent on|off)       this session's agent screen on / off (session = $HERMES_VDISPLAY_SESSION or
                                  $HERMES_SESSION_ID, else "manual"); never touches the screen-off state
+  on --mode <W>x<H>@<Hz>         same, with a custom resolution + refresh rate (320..7680 x 240..4320, 30..500 Hz; SudoVDA refuses < 30 Hz)
+  mode <W>x<H>@<Hz>              change THIS session's agent screen mode (any mode SudoVDA accepts) -> JSON incl.
+                                 agent_mode + geometry. Tries ChangeDisplaySettingsEx; if the driver does not list
+                                 the mode the screen is removed + re-added with it and its windows moved back. The
+                                 mode is remembered per session (the next `on` reuses it).
+  mode                           print this session's mode (+ default); mode --default [<W>x<H>@<Hz>|reset] gets/sets
+                                 the default mode for new agent screens (no daemon needed)
   agents                         JSON: open agent screens {session: display}
   screens                        JSON: every screen (phone screen manager)
   screen off | screen on [disp]  physical screens go dark; one stand-in per physical screen takes its windows; real
@@ -342,6 +349,86 @@ def _stage_new(name, *a, **kw):
 # lower rates (5-24) are refused and the monitor never attaches.
 AGENT_MODE = (1280, 800, 30)
 USER_HZ = 30
+MIN_HZ = 30   # lowest refresh rate SudoVDA actually applies (5-24 Hz: the screen silently stays on another mode)
+
+# An agent screen is closed once its session has been missing from the gateway's live list for this many MINUTES
+# (the reaper polls once a minute, so this is also the number of consecutive misses). Was 10; 60 so a session
+# that is merely closed for a while keeps its screen and windows.
+REAP_AFTER_MIN = 60
+
+MODES = STATE / "modes.json"   # {"default": [w,h,hz]|null, "sessions": {sid: [w,h,hz]}}: chosen modes, survive daemon exits
+MODE_LIMITS = ((320, 7680), (240, 4320), (MIN_HZ, 500))   # width, height, Hz (the driver may still refuse some modes; set_mode/agent_on verify the real result)
+
+
+def parse_mode(text):
+    """'1920x1080@60' (also 1920X1080@60 / 1920*1080@60; @Hz optional = 30) -> (w, h, hz); ValueError if bad."""
+    m = re.fullmatch(r"\s*(\d{1,5})\s*[xX*]\s*(\d{1,5})\s*(?:@\s*(\d{1,4}))?\s*(?:hz)?\s*", str(text), re.I)
+    if not m:
+        raise ValueError(f"bad mode {text!r}: expected <W>x<H>@<Hz>, e.g. 1920x1080@60")
+    return validate_mode(int(m.group(1)), int(m.group(2)), int(m.group(3) or USER_HZ))
+
+
+def validate_mode(w, h, hz):
+    try:
+        if isinstance(w, bool) or isinstance(h, bool) or isinstance(hz, bool):
+            raise ValueError
+        w, h, hz = int(w), int(h), int(hz)
+    except (TypeError, ValueError):
+        raise ValueError("mode needs positive integers: width, height, refresh rate (Hz)")
+    for v, (lo, hi), n in zip((w, h, hz), MODE_LIMITS, ("width", "height", "refresh rate")):
+        if not lo <= v <= hi:
+            raise ValueError(f"{n} {v} out of range {lo}..{hi}")
+    return w, h, hz
+
+
+def _mode_matches(got, want):
+    """got/want = (w, h, hz); refresh rate may differ by 1 (59 vs 60 rounding)."""
+    return bool(got) and tuple(got[:2]) == tuple(want[:2]) and abs(int(got[2]) - int(want[2])) <= 1
+
+
+def _mode_fail_msg(want, now):
+    got = f"{now['w']}x{now['h']}@{now['hz']}" if now else "no screen"
+    return (f"SudoVDA did not apply {want[0]}x{want[1]}@{want[2]} (screen runs {got}); "
+            f"refresh rates below {MIN_HZ} Hz are not supported")
+
+
+def _modes_load():
+    d = _jload(MODES, {})
+    return d if isinstance(d, dict) else {}
+
+
+def saved_mode(sid):
+    """This session's chosen mode, else the default mode, else AGENT_MODE."""
+    d = _modes_load()
+    for v in ((d.get("sessions") or {}).get(sid), d.get("default")):
+        try:
+            return validate_mode(*v)
+        except Exception:
+            pass
+    return AGENT_MODE
+
+
+def _modes_save(sid=None, mode=None, default="keep"):
+    d = _modes_load()
+    d.setdefault("sessions", {})
+    if sid and mode:
+        d["sessions"][sid] = list(mode)
+    if default != "keep":
+        d["default"] = list(default) if default else None
+    STATE.mkdir(parents=True, exist_ok=True)
+    MODES.write_text(json.dumps(d), encoding="utf-8")
+
+
+def _mode_listed(name, w, h, hz):
+    """Is exactly this mode in the driver's mode list for the display?"""
+    i = 0
+    while True:
+        m = DEVMODEW(); m.dmSize = ctypes.sizeof(m)
+        if not u32.EnumDisplaySettingsW(name, i, ctypes.byref(m)):
+            return False
+        i += 1
+        if (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency) == (w, h, hz):
+            return True
 
 
 def _best_mode(name, want_w, want_h, want_hz=USER_HZ):
@@ -485,13 +572,19 @@ class Daemon:
     # -- state ------------------------------------------------------------------------------------------
     def publish(self):
         st = {"api": API, "pid": os.getpid(), "t": time.time(), "screen_off": self.so, "agents": self.agents,
-              "elevated": _is_admin(), "busy": self.busy}
+              "elevated": _is_admin(), "busy": self.busy,
+              "default_mode": _modes_load().get("default"),
+              "modes": {k: v.get("mode") for k, v in self.agents.items()}}
         tmp = DSTATE.with_name("state.tmp")
         tmp.write_text(json.dumps(st), encoding="utf-8")
         os.replace(tmp, DSTATE)
 
-    def summary(self):
-        return {"ok": True, "mode": mode_now(), "agent": agent_on(), "screen_off": screen_off(),
+    def summary(self, sid=None):
+        mode = (self.agents.get(sid) or {}).get("mode") if sid else None
+        geo = vdd(sid) if sid and mode else None
+        return {"ok": True, "agent_mode": {"w": geo["w"], "h": geo["h"], "hz": geo["hz"]} if geo else None,   # the ACTUAL running mode
+                "agent_modes": {k: v.get("mode") for k, v in self.agents.items()},
+                "geometry": geo, "mode": mode_now(), "agent": agent_on(), "screen_off": screen_off(),
                 "off": sorted(off_names()), "agents": {k: v["name"] for k, v in self.agents.items()},
                 "elevated": _is_admin()}
 
@@ -586,28 +679,32 @@ class Daemon:
             raise RuntimeError(f"could not keep {still} off / {miss} on")
 
     # -- agent screens ----------------------------------------------------------------------------------
-    def agent_on(self, sid, home="", cwd=""):
+    def agent_on(self, sid, home="", cwd="", mode=None):
         if not self.h:
             raise RuntimeError("SudoVDA driver not installed (run: hermes-vdisplay install)")
+        explicit = mode is not None
+        mode = validate_mode(*mode) if explicit else saved_mode(sid)   # explicit > this session's saved > default > built-in
         a = self.agents.get(sid)
         if a and vdd(sid):
             a.update(home=home or a.get("home", ""), cwd=cwd or a.get("cwd", ""))
+            if explicit and tuple(a.get("mode") or ()) != mode:
+                self.set_mode(sid, mode)
             return
         if a:
             self.drop_agent(sid, evacuate=False)
         used = {int(re.sub(r"\D", "", v["label"]) or 0) for v in self.agents.values()}
         n = next(i for i in range(1, 99) if i not in used)
         _tlog(f"agent_on {sid} n={n} off={sorted(off_names())} phys_att={[d['name'] for d in physical() if d['attached']]}")
-        name, guids = self.add_visible(_agent_guid(sid), 0, AGENT_MODE, f"Hermes Agent{n}", f"HRMSAGT{n:04d}",
+        name, guids = self.add_visible(_agent_guid(sid), 0, mode, f"Hermes Agent{n}", f"HRMSAGT{n:04d}",
                                        _svda_guid(100 + n), 100 + n)
         self.agents[sid] = {"name": name, "guids": [str(g) for g in guids], "label": f"Hermes Agent{n}",
-                            "home": home, "cwd": cwd, "t": time.time()}
+                            "home": home, "cwd": cwd, "t": time.time(), "mode": list(mode)}
         self.publish()
         try:
             time.sleep(0.5)
             self.reassert_off()   # the add alone may already have dropped a physical screen
             x, y = _right_edge(skip={name})
-            w, h, hz = _best_mode(name, *AGENT_MODE)
+            w, h, hz = _best_mode(name, *mode)
             cur = next((d for d in displays() if d["name"] == name), None)
             if not (cur and cur["attached"] and (cur["x"], cur["y"], cur["w"], cur["h"]) == (x, y, w, h)):
                 # Windows may leave a new monitor detached (or cloned): place + attach it ourselves, right of the rest
@@ -620,12 +717,88 @@ class Daemon:
                             pass
                 _apply()
             self.reassert_off()
-            if not vdd(sid):
+            now = vdd(sid)
+            if not now:
                 raise RuntimeError("agent screen did not attach")
+            actual = (now["w"], now["h"], now["hz"])
+            if explicit and not _mode_matches(actual, mode):
+                raise RuntimeError(_mode_fail_msg(mode, now))
+            self.agents[sid]["mode"] = list(actual)   # always the mode the screen really runs
+            if explicit:
+                _modes_save(sid, mode)
         except Exception:
             self.drop_agent(sid, evacuate=False)
             raise
         _tlog(f"agent_on done {sid} -> {name} off={sorted(off_names())} phys_att={[d['name'] for d in physical() if d['attached']]}")
+
+    def set_mode(self, sid, mode):
+        """Change an open agent screen's resolution/refresh rate. 1) ChangeDisplaySettingsEx (CDS_UPDATEREGISTRY) when
+        the driver lists the mode; 2) otherwise (or if that fails) remove + re-add the monitor with the custom mode
+        (SudoVDA's add IOCTL takes any width/height/Hz). Windows on the screen are moved back afterwards. A driver
+        refusal rolls back to the old mode and raises."""
+        mode = validate_mode(*mode)
+        a, cur = self.agents.get(sid), vdd(sid)
+        if not a or not cur:
+            raise RuntimeError("no agent screen for this session: run `on` first (or `on --mode WxH@Hz`)")
+        old = tuple(a.get("mode") or AGENT_MODE)
+        name = a["name"]
+        snap = [r for r in _agent_rects() if r["display"] == name]
+        done = (cur["w"], cur["h"], cur["hz"]) == mode
+        via = "unchanged" if done else "ChangeDisplaySettingsEx"
+        if not done and _mode_listed(name, *mode):
+            try:
+                _stage(name, cur["x"], cur["y"], *mode)
+                _apply()
+                self.reassert_off()
+                now = vdd(sid)
+                done = bool(now and (now["w"], now["h"], now["hz"]) == mode)
+            except RuntimeError as e:
+                _tlog(f"set_mode {name}: ChangeDisplaySettingsEx failed ({e}) -> re-add")
+        if done:
+            a["mode"] = list(mode)
+            try:
+                _agent_rects_restore(snap)
+            except Exception:
+                pass
+        else:
+            via = "re-add"
+            home, cwd = a.get("home", ""), a.get("cwd", "")
+            self.drop_agent(sid, evacuate=False)
+            try:
+                self.agent_on(sid, home, cwd, mode)
+            except Exception as e:
+                try:
+                    self.agent_on(sid, home, cwd, old)   # roll back
+                except Exception:
+                    pass
+                msg = str(e)
+                raise RuntimeError(msg if msg.startswith("SudoVDA did not apply") else f"SudoVDA rejected {mode[0]}x{mode[1]}@{mode[2]}: {e}")
+            now = vdd(sid)
+            if now:
+                for r in snap:   # windows that Windows shoved aside go back to the same spot on the new screen
+                    h = r["hwnd"]
+                    if u32.IsWindow(h) and _pid(h) == r["pid"] and not u32.IsIconic(h) and not u32.IsZoomed(h):
+                        x, y, cw, ch = r["rel"]
+                        cw, ch = min(cw, now["w"]), min(ch, now["h"])
+                        u32.SetWindowPos(h, None, now["x"] + max(0, min(x, now["w"] - cw)), now["y"] + max(0, min(y, now["h"] - ch)),
+                                         cw, ch, SWP_NOZORDER | SWP_NOACTIVATE)
+        now = vdd(sid)
+        got = (now.get("w"), now.get("h"), now.get("hz")) if now else (None, None, None)
+        if not _mode_matches(got, mode):   # never report (or remember) a mode the driver did not apply
+            _tlog(f"set_mode {sid} {mode} NOT applied: screen runs {got}; restoring {old}")
+            if now and _mode_matches(got, old):
+                a["mode"] = list(got)
+            else:
+                home, cwd = a.get("home", ""), a.get("cwd", "")
+                self.drop_agent(sid, evacuate=False)
+                try:
+                    self.agent_on(sid, home, cwd, old)
+                except Exception:
+                    pass
+            raise RuntimeError(_mode_fail_msg(mode, now))
+        a["mode"] = list(got)
+        _modes_save(sid, mode)
+        _tlog(f"set_mode {sid} {old} -> {mode} via {via}: now {got}")
 
     def drop_agent(self, sid, evacuate=True):
         a = self.agents.get(sid)
@@ -824,7 +997,9 @@ class Daemon:
     def _handle(self, cmd, a, env):
         if True:
             if cmd == "agent_on":
-                self.agent_on(env.get("sid") or "manual", env.get("home", ""), env.get("cwd", ""))
+                self.agent_on(env.get("sid") or "manual", env.get("home", ""), env.get("cwd", ""), a.get("mode"))
+            elif cmd == "set_mode":
+                self.set_mode(env.get("sid") or "manual", a["mode"])
             elif cmd == "agent_off":
                 self.agent_off(env.get("sid") or "manual")
             elif cmd == "screen_off":
@@ -852,7 +1027,7 @@ class Daemon:
             elif cmd != "ping":
                 raise RuntimeError(f"unknown daemon command {cmd!r}")
             self.publish()
-            res = self.summary()
+            res = self.summary(env.get("sid") or "manual")
             if not self.agents and not self.so:
                 self.stop.set()   # nothing wanted any more: the daemon (and so every monitor) goes away
             return res
@@ -926,8 +1101,8 @@ class Daemon:
 
     def reaper_loop(self):
         """A session's screen is dropped once the session is open on neither the phone nor the PC (gone from the
-        gateway's live list on REAP_MISSES consecutive 60 s polls, i.e. ~10 min)."""
-        REAP_MISSES = 10
+        gateway's live list on REAP_AFTER_MIN consecutive 60 s polls, i.e. 60 min)."""
+        REAP_MISSES = REAP_AFTER_MIN
         missing = {}
         while True:
             time.sleep(60)
@@ -1965,6 +2140,11 @@ def shot_display(name, out=None, quality=70, max_w=1600):
 
 
 # ---------------------------------------------------------------- CLI
+def _cur_mode(v):
+    """Current mode of this session's agent screen: {w,h,hz} or None when it is off."""
+    return {"w": v["w"], "h": v["h"], "hz": v["hz"]} if v else None
+
+
 def status():
     _recover()
     v, ok = vdd(), svda_installed()
@@ -1972,6 +2152,7 @@ def status():
             "guard_task": _task_exists(), "session": _sid(), "agent": bool(v),
             "screen_off": screen_off(), "attached": bool(v), "mode": mode_now(), "user_screen_available": ok,
             "virtual": v, "agents": {k: a.get("name") for k, a in _agents_state().items()},
+            "agent_mode": _cur_mode(v), "saved_mode": list(saved_mode(_sid())), "default_mode": _modes_load().get("default"),
             "user_screen": vuser(), "physical": [d for d in physical() if d["attached"]]}
 
 
@@ -1996,6 +2177,31 @@ def _monitor_power(dim):
     print(json.dumps({"ok": bool(ok), "monitors": "off" if dim else "on", "unstable": True}))
     print("note: screen dim/undim is experimental: any input wakes the monitors; prefer `screen off`", file=sys.stderr)
     return 0 if ok else 1
+
+
+def _jerr(msg):
+    print(json.dumps({"ok": False, "error": msg})); return 1
+
+
+def _mode_cli(r):
+    """mode | mode <WxH@Hz> | mode --default [<WxH@Hz>|reset]"""
+    try:
+        if r[:1] == ["--default"]:
+            if len(r) > 1:
+                _modes_save(default=None if r[1] == "reset" else parse_mode(" ".join(r[1:])))
+            print(json.dumps({"ok": True, "default_mode": _modes_load().get("default"), "builtin": list(AGENT_MODE)})); return 0
+        if not r:
+            print(json.dumps({"ok": True, "agent_mode": _cur_mode(vdd()), "saved_mode": list(saved_mode(_sid())),
+                              "default_mode": _modes_load().get("default")})); return 0
+        if r[0].startswith("--"):
+            return _jerr(f"unknown option {r[0]}")
+        mode = parse_mode(" ".join(r))
+    except ValueError as e:
+        return _jerr(str(e))
+    try:
+        return _final(_rpc("set_mode", {"mode": list(mode)}, start=False) or {"ok": False, "error": "no agent screen for this session: run `on` first"})
+    except RuntimeError as e:
+        return _jerr(str(e))
 
 
 def main(a):
@@ -2030,8 +2236,19 @@ def main(a):
         to_extend() if not _daemon_info() else None; return _final()
     if c == "daemon-stop":
         return _final(_rpc("stop", start=False) or {"ok": True, "daemon": False})
+    if c == "mode" and (not r or r[0].startswith("--") or re.match(r"\s*\d", r[0])):
+        return _mode_cli(r)
     if c in ("on", "agent-on") or (c == "agent" and r[:1] == ["on"]):
-        return _final(_rpc("agent_on"))
+        rr = r[1:] if c == "agent" else r
+        mode = None
+        if "--mode" in rr:
+            try:
+                mode = parse_mode(rr[rr.index("--mode") + 1])
+            except IndexError:
+                return _jerr("--mode needs <W>x<H>@<Hz>")
+            except ValueError as e:
+                return _jerr(str(e))
+        return _final(_rpc("agent_on", {"mode": list(mode)} if mode else None))
     if c in ("off", "agent-off") or (c == "agent" and r[:1] == ["off"]):
         return _final(_rpc("agent_off", start=False) or _final())
     if c in ("screen-off", "screen-on", "screen", "mode", "extend", "second-only"):

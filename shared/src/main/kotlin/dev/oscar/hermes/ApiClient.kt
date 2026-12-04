@@ -31,19 +31,76 @@ data class Msg(val role: String, val content: String, val id: Int? = null, val s
 data class HistoryPage(val msgs: List<Msg>, val nextOffset: Int, val turns: Int, val hasOlder: Boolean)
 
 /** One step of Hermes's work shown (collapsed) above a reply: thinking text or a tool call with its output. */
-data class Step(val kind: String, val name: String, val detail: String, val output: String? = null, val toolId: String? = null)
+data class Step(val kind: String, val name: String, val detail: String, val output: String? = null, val toolId: String? = null,
+    /** kind "clarify": the questions Hermes asked with the user's answers (answer null = skipped); replaces the plain tool step. */
+    val clarify: List<ClarifyAns>? = null)
+/** One answered clarify question; [answer] is comma-joined for multi-select, null when skipped. */
+data class ClarifyAns(val question: String, val answer: String?)
+
+/** A run of a reply's steps up to (not including) a clarify step, followed by that clarify's card ([clarify] null = the tail after the last one). */
+data class StepChunk(val steps: List<Step>, val clarify: List<ClarifyAns>?)
+
+/** Splits a reply's chronological steps at each clarify step so the answered card sits where the clarify happened; later steps land in the next chunk. */
+fun splitAtClarify(steps: List<Step>): List<StepChunk> {
+    val out = mutableListOf<StepChunk>(); var cur = mutableListOf<Step>()
+    for (s in steps) {
+        val c = s.clarify
+        if (s.kind == "clarify" && c != null) { out.add(StepChunk(cur, c)); cur = mutableListOf() } else cur.add(s)
+    }
+    if (cur.isNotEmpty() || out.isEmpty()) out.add(StepChunk(cur, null))
+    return out
+}
 
 object Steps {
+    fun isVision(name: String) = name.endsWith("vision_analyze")
+    /** The analysed image of a vision_analyze card: argsText puts image_url on the first line (a JSON detail is parsed too). */
+    fun visionImage(name: String, detail: String): String? {
+        if (!isVision(name)) return null
+        val t = detail.trim()
+        if (t.startsWith("{")) runCatching { JSONObject(t).optString("image_url") }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
+        return t.lineSequence().firstOrNull()?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("{") }
+    }
+    /** A PC path the relay can read: "/c/Users/x" becomes "C:\Users\x"; null when [ref] is an http(s) url. */
+    fun localPcPath(ref: String): String? {
+        if (ref.startsWith("http://", true) || ref.startsWith("https://", true)) return null
+        val m = Regex("^/([a-zA-Z])/(.*)$").find(ref) ?: return ref.removePrefix("file:///")
+        return m.groupValues[1].uppercase() + ":\\" + m.groupValues[2].replace('/', '\\')
+    }
+
     /** Short, readable form of a tool's arguments (the command for terminal, the code for execute_code, ...). */
     fun argsText(name: String, args: Any?): String {
         val o = when (args) { is JSONObject -> args; is String -> runCatching { JSONObject(args) }.getOrNull(); else -> null }
             ?: return (args?.toString() ?: "").take(600)
+        if (isVision(name) && o.optString("image_url").isNotBlank()) return (o.optString("image_url") + "\n" + o.optString("question")).trim().take(1200)
         for (k in listOf("command", "code", "query", "url", "path", "goal", "question")) if (o.has(k) && !o.isNull(k)) {
             val v = o.opt(k); return (if (v is String) v else v.toString()).take(1200)
         }
         if (name == "clarify") o.optJSONArray("questions")?.let { q ->
             return (0 until q.length()).mapNotNull { q.optJSONObject(it)?.optString("question") }.joinToString(" / ") }
         return o.toString().take(600)
+    }
+
+    /** Questions of a clarify call's arguments: {question, choices} or {questions:[{question, choices}]}. */
+    fun clarifyQuestions(args: Any?): List<String> {
+        val o = when (args) { is JSONObject -> args; is String -> runCatching { JSONObject(args) }.getOrNull(); else -> null } ?: return emptyList()
+        o.optJSONArray("questions")?.let { q -> return (0 until q.length()).mapNotNull { q.optJSONObject(it)?.optString("question")?.takeIf { s -> s.isNotBlank() } } }
+        return listOfNotNull(o.optString("question").takeIf { it.isNotBlank() })
+    }
+    /** A submitted answer as text: a JSON array (multi-select) becomes a comma-joined list; blank = null (skipped). */
+    fun answerText(a: String?): String? {
+        val t = a?.trim().orEmpty()
+        if (t.startsWith("[")) runCatching { JSONArray(t) }.getOrNull()?.let { j -> return (0 until j.length()).joinToString(", ") { j.optString(it) }.takeIf { it.isNotBlank() } }
+        return t.takeIf { it.isNotEmpty() }
+    }
+    /** The answered questions of a clarify tool result ({responses:[{question, user_response, status}]}); [asked] when it has none. */
+    fun clarifyAnswers(raw: String, asked: List<ClarifyAns>): List<ClarifyAns> {
+        val r = runCatching { JSONObject(raw).optJSONArray("responses") }.getOrNull() ?: return asked
+        val out = (0 until r.length()).mapNotNull { r.optJSONObject(it) }.map { q ->
+            val a = q.opt("user_response")
+            val ans = when (a) { is JSONArray -> (0 until a.length()).joinToString(", ") { a.optString(it) }; null, JSONObject.NULL -> null; else -> a.toString() }
+            ClarifyAns(q.optString("question"), ans?.takeIf { it.isNotBlank() })
+        }
+        return out.ifEmpty { asked }
     }
 
     /** Tool output for display; clarify results become "question → answer". */
@@ -216,13 +273,15 @@ class ApiClient(
                     val calls = r.opt("tool_calls").let { if (it is String) runCatching { JSONArray(it) }.getOrNull() else it as? JSONArray }
                     if (calls != null) for (j in 0 until calls.length()) calls.optJSONObject(j)?.let { c ->
                         val f = c.optJSONObject("function"); val name = f?.optString("name").orEmpty().ifBlank { c.optString("name") }
-                        pending.add(Step("tool", name, Steps.argsText(name, f?.opt("arguments")), null, c.optString("id")))
+                        if (name == "clarify") pending.add(Step("clarify", name, "", null, c.optString("id"), Steps.clarifyQuestions(f?.opt("arguments")).map { ClarifyAns(it, null) }))
+                        else pending.add(Step("tool", name, Steps.argsText(name, f?.opt("arguments")), null, c.optString("id")))
                     }
                 }
                 "tool" -> {
                     val tid = r.optString("tool_call_id"); val name = r.optString("tool_name")
                     val k = pending.indexOfLast { it.toolId == tid }.takeIf { it >= 0 } ?: pending.indexOfLast { it.kind == "tool" && it.output == null }
-                    if (k >= 0) pending[k] = pending[k].copy(output = Steps.outputText(pending[k].name.ifBlank { name }, contentText(r.opt("content"))))
+                    if (k >= 0) pending[k] = if (pending[k].kind == "clarify") pending[k].copy(clarify = Steps.clarifyAnswers(contentText(r.opt("content")), pending[k].clarify.orEmpty()))
+                        else pending[k].copy(output = Steps.outputText(pending[k].name.ifBlank { name }, contentText(r.opt("content"))))
                 }
             }
         }

@@ -194,6 +194,26 @@ class PcController(val hub: ChatController) {
         } finally { tmp.delete() }
     }
 
+    private val readCache = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ByteArray>) = size > 24
+    })
+    /** Bytes of an image for a tool card: http(s) url directly, else a PC path through the relay's /fs/download. Cached per ref+host. */
+    suspend fun readImage(ref: String, hostId: String): ByteArray = withContext(Dispatchers.IO) {
+        val ck = hostId + "|" + ref
+        readCache[ck]?.let { return@withContext it }
+        val local = Steps.localPcPath(ref)
+        val req = if (local == null) okhttp3.Request.Builder().url(ref).build() else {
+            val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
+            okhttp3.Request.Builder().url(hub.relayBaseOf(hostId).trimEnd('/') + "/fs/download?path=" + java.net.URLEncoder.encode(local, "UTF-8")).header("Authorization", "Bearer $key").build()
+        }
+        val bytes = streamHttp.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw ApiException("HTTP ${r.code}")
+            r.body!!.bytes()
+        }
+        readCache[ck] = bytes
+        bytes
+    }
+
     /** Phone file -> a PC folder (throws ApiException("exists") when the name is taken and [overwrite] is false). */
     suspend fun fsUpload(name: String, open: () -> java.io.InputStream, folder: String, overwrite: Boolean, hostId: String) = withContext(Dispatchers.IO) {
         val key = hub.relayKeyOf(hostId) ?: throw ApiException(s(Str.err_set_key))
@@ -231,10 +251,10 @@ class PcController(val hub: ChatController) {
         encodeBase64 = { java.util.Base64.getEncoder().encodeToString(it) })
 
     /** Reads each source on IO and queues it as an attachment for [hostId] (the chat's host at pick time); [makers] build the platform sources lazily. */
-    fun addAttachments(hostId: String, makers: List<() -> AttachmentSource>) = scope.launch {
+    fun addAttachments(hostId: String, makers: List<() -> AttachmentSource>, c: Chat = hub.cur) = scope.launch {
         if (!hub.hotfix.attachments) { hub.error = s(Str.attachments_disabled); return@launch }
         for (m in makers) {
-            try { hub.attachments.add(withContext(Dispatchers.IO) { uploader.read(m(), { hub.relayBaseOf(hostId) }, { hub.relayKeyOf(hostId) }) }.copy(hostId = hostId)) } catch (e: CancellationException) { throw e } catch (e: Exception) { hub.error = e.message ?: e.toString() }
+            try { c.attachments.add(withContext(Dispatchers.IO) { uploader.read(m(), { hub.relayBaseOf(hostId) }, { hub.relayKeyOf(hostId) }) }.copy(hostId = hostId)) } catch (e: CancellationException) { throw e } catch (e: Exception) { hub.error = e.message ?: e.toString() }
         }
     }
 

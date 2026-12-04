@@ -76,7 +76,7 @@ fun NewChatPicker(vm: ChatViewModel, onDismiss: () -> Unit) {
                     val targets: List<Project?> = listOf<Project?>(null) + pg.projects.filter { !it.isHome && !it.archived }
                     targets.forEach { p ->
                         item(key = "target:$hid|$prof|${p?.id ?: "__home"}", contentType = "target") {
-                            Row(Modifier.fillMaxWidth().clickable { onDismiss(); vm.c.newChatAt(hid, prof, p?.id) }
+                            Row(Modifier.fillMaxWidth().clickable { onDismiss(); vm.panes.inOther { vm.c.newChatAt(hid, prof, p?.id) } }
                                 .height(44.dp).padding(start = 40.dp, end = 20.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Default.Folder, null, Modifier.size(18.dp), tint = cs.secondary)

@@ -20,7 +20,10 @@ $PY = "$env:LOCALAPPDATA\hermes\hermes-agent\venv\Scripts\python.exe"
 
 | Command | Effect |
 |---|---|
-| `status` | `agent` (agent screen on?), `screen_off`, geometry; legacy `mode` = off / extend / second-only |
+| `status` | `agent` (agent screen on?), `agent_mode` `{w,h,hz}`, `saved_mode`, `default_mode`, `screen_off`, geometry; legacy `mode` = off / extend / second-only |
+| `mode <W>x<H>@<Hz>` | Change *this session's* agent screen to a custom resolution + refresh rate (320..7680 × 240..4320, 30..500 Hz; below 30 Hz is rejected up front, and any mode the driver does not really apply is rolled back and reported as `ok:false` → JSON `{ok:false,error}`). Prints JSON with `agent_mode` and `geometry`. Tries `ChangeDisplaySettingsEx` (CDS_UPDATEREGISTRY) when the driver lists the mode, else removes + re-adds the monitor with the new mode (SudoVDA's add IOCTL takes any W/H/Hz) and moves the agent windows back. Remembered per session: the next `on` reuses it |
+| `mode` / `mode --default [<W>x<H>@<Hz>\|reset]` | Print the session's mode / get or set the default mode for new agent screens (`modes.json` in the state dir; built-in default 1280×800@30) |
+| `on --mode <W>x<H>@<Hz>` | Agent screen on with that mode (changes it if already on) |
 | `on` / `off` | Agent screen (1st virtual monitor) on, to the right of the other screens (the daemon starts on demand) / off |
 | `screen off` | Main screen goes dark; your windows move to the user screen (2nd virtual monitor). Any real key or mouse input turns it back on |
 | `screen on` | Main screen back, windows restored to where they were, user screen detached |
@@ -89,7 +92,7 @@ One daemon (`hermes-vdisplay.py _daemon`, started on demand by the first `on` / 
 - **Screen off and agent screen are independent**: toggling one never changes the other. After every monitor add/remove the daemon re-asserts screen-off.
 - `_daemon` is the only internal command (the tray starts it with `python -I hermes-vdisplay.py _daemon` when `state.json` says an agent screen or screen-off is wanted but no daemon runs). **Upgrading from an older version: re-run `install-vdd.ps1` once** (re-registers the task with `_daemon`; the old `_guard` command line is still accepted until then).
 - Compatible callers: relay `/vdisplay/{status,on,off,screen-off,screen-on,shot}` and `screens` use only commands unchanged in API 2.
-- A session's agent screen is reclaimed once it is missing from the gateway live list on 10 consecutive 60 s polls (~10 min).
+- A session's agent screen is reclaimed once it is missing from the gateway live list on `REAP_AFTER_MIN` (= 60) consecutive 60 s polls, i.e. 60 min.
 - Logs: `timing.log` (daemon steps), `error.log` (all tracebacks).
 - **Elevation:** `install-vdd.ps1` (run in an elevated shell, one UAC prompt) registers the scheduled task `HermesVDisplayGuard` (RunLevel Highest, interactive logon). Afterwards the CLI starts the daemon with `schtasks /Run`, so there is no UAC prompt per start and the daemon can move windows of elevated apps (UIPI). `hermes-vdisplay install-task` re-registers only the task. If the task is missing (or fails to start), the CLI falls back to an unelevated daemon and prints a warning to stderr. `status` reports `elevated` (true when the running daemon has admin rights). `HERMES_VDISPLAY_NO_TASK=1` forces an unelevated daemon (debugging).
 - **Independence rule:** screen off and agent screen never change each other's state; `agent on/off` never alters screen-off and `screen off` never puts user windows on the agent screen.

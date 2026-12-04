@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--github", action="store_true")
     ap.add_argument("--hotfix", action="store_true", help="only publish hotfix.json")
     ap.add_argument("--no-bump", action="store_true")
+    ap.add_argument("--offline", action="store_true", help="gradle --offline")
     a = ap.parse_args()
     if a.hotfix:
         return publish_hotfix()
@@ -54,7 +55,7 @@ def main():
     env = dict(os.environ)
     if not Path(env.get("JAVA_HOME", "")).joinpath("bin").is_dir():  # e.g. an MSYS-style /c/... path
         env["JAVA_HOME"] = "C:/Java/jdk21"
-    r = subprocess.run([gradlew, "assembleDebug", "--console=plain"], cwd=ROOT, timeout=1200, env=env)
+    r = subprocess.run([gradlew, "assembleDebug", "--console=plain"] + (["--offline"] if a.offline else []), cwd=ROOT, timeout=1200, env=env)
     if r.returncode:
         sys.exit("build failed")
 

@@ -23,6 +23,24 @@ class SecureStore(ctx: Context) : Store {
     override var clock: String
         get() = prefs.getString("clock", "system")!!
         set(v) = prefs.edit().putString("clock", v).apply()
+    /** Settings > Appearance: max panes side by side in landscape (1..3). */
+    var splitPanes: Int
+        get() = prefs.getInt("split_panes", 2).coerceIn(1, 3)
+        set(v) { prefs.edit().putInt("split_panes", v.coerceIn(1, 3)).apply() }
+    /** Settings > Appearance: one tab row above all split panes (true) or one per pane (false). */
+    var globalTabs: Boolean
+        get() = prefs.getBoolean("global_tabs", false)
+        set(v) { prefs.edit().putBoolean("global_tabs", v).apply() }
+    /** Settings > Appearance: "Recent" group on top of the Sessions page. */
+    var forceLandscapeImages: Boolean
+        get() = prefs.getBoolean("force_landscape_images", false)
+        set(v) { prefs.edit().putBoolean("force_landscape_images", v).apply() }
+    var showRecent: Boolean
+        get() = prefs.getBoolean("show_recent", false)
+        set(v) { prefs.edit().putBoolean("show_recent", v).apply() }
+    var recentCount: Int
+        get() = prefs.getInt("recent_count", 10)
+        set(v) { prefs.edit().putInt("recent_count", v).apply() }
     override var allowLan: Boolean
         get() = prefs.getBoolean("allow_lan_http", false)
         set(v) { prefs.edit().putBoolean("allow_lan_http", v).apply(); ApiClient.allowLanHttp = v }
@@ -46,6 +64,10 @@ class SecureStore(ctx: Context) : Store {
     /** Last session list + project tree per host and profile (JSON), so the session page opens instantly. */
     override fun lastOpenedRaw(): String? = prefs.getString("last_opened", null)
     override fun setLastOpenedRaw(v: String) { prefs.edit().putString("last_opened", v).apply() }
+    override fun openTabsRaw(): String? = prefs.getString("open_tabs", null)
+    override fun expandLevel(): Int = prefs.getInt("expand_level", 1)
+    override fun setExpandLevel(v: Int) { prefs.edit().putInt("expand_level", v).apply() }
+    override fun setOpenTabsRaw(v: String) { prefs.edit().putString("open_tabs", v).apply() }
     override fun snap(hostId: String, profile: String): String? = prefs.getString("snap_${hostId}_$profile", null)
     override fun setSnap(hostId: String, profile: String, json: String) =
         prefs.edit().putString("snap_${hostId}_$profile", json).apply()

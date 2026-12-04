@@ -57,10 +57,50 @@ _WS_COUNT = 0
 SEND_TIMEOUT = 30    # a phone that stops reading is dropped instead of stalling the pump (and memory) forever
 
 
+USE_INTERACTIVE_TICKET = True
+_NO_PROFILE_METHODS = {"client.capabilities"}  # strict schema without `profile` (tui_gateway/contracts/liveness.py)
+
+
+def inject_profile(text: str, profile: str) -> str:
+    """Host-scoped socket: /api/ws ignores ?profile=, so stamp the socket's profile into every request, as the
+    Desktop app's requestGatewayForProfile does. The gateway forwards it to that profile's authority and strips it
+    for the launch profile (gateway/session_controls.py _PROFILE_IMPLICIT). Replies to server requests (no
+    `method`) and requests that already name a profile pass untouched."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(d, dict) or not isinstance(d.get("method"), str) or d["method"] in _NO_PROFILE_METHODS:
+        return text
+    params = d.get("params")
+    if params is None:
+        params = d["params"] = {}
+    if not isinstance(params, dict) or "profile" in params:
+        return text
+    params["profile"] = profile
+    return json.dumps(d, ensure_ascii=False)
+
+
 async def attach(profile: str) -> dict:
+    """Upstream WebSocket for *profile*. Fast path: a host-scoped ``interactive`` ticket from the long-lived ticket
+    server (~30 ms, the Desktop app's own route: one socket per ``?profile=``). Fallback: ``hermes gateway attach``
+    (~13 s each; a reconnect storm of a dozen sockets queued behind it kept every client spinning)."""
+    # The native /api/ws ignores ?profile=: the socket is host-scoped and the caller MUST pass every request through
+    # inject_profile(..., a["inject"]) or it is answered for the gateway's launch profile.
+    if USE_INTERACTIVE_TICKET:
+        try:
+            origin, t = await TICKETS.ticket(profile, "interactive")
+            url = origin.replace("http", "ws", 1).rstrip("/") + "/api/ws"
+            return {"url": url, "protocols": ["hermes-gateway-v1", "hermes-gateway-ticket." + t], "inject": profile}
+        except Exception as e:
+            log.info("interactive ticket for %s failed (%s); falling back to gateway attach", profile, e)
+    return await _attach_slow(profile)
+
+
+async def _attach_slow(profile: str) -> dict:
     global _ATTACH_SEM
     if _ATTACH_SEM is None:
-        _ATTACH_SEM = asyncio.Semaphore(3)
+        _ATTACH_SEM = asyncio.Semaphore(8)  # each attach is a ~13 s subprocess; 3 queued a reconnect storm for minutes
     async with _ATTACH_SEM:
         try:
             return await _attach(profile)
@@ -98,15 +138,15 @@ class TicketServer:
         if not self.origin:
             raise RuntimeError("ticket server: no api_origin")
 
-    async def ticket(self, profile: str):
+    async def ticket(self, profile: str, purpose: str = "native-http"):
         async with self.lock:
             for attempt in (1, 2):
                 try:
                     if self.proc is None or self.proc.returncode is not None:
                         await self._start()
                     self.n += 1
-                    req = {"id": str(self.n), "purpose": "native-http"}
-                    if profile != "default":
+                    req = {"id": str(self.n), "purpose": purpose}
+                    if profile != "default" and purpose != "interactive":  # interactive is host-scoped; ?profile= on the socket picks
                         req["profile"] = profile
                     self.proc.stdin.write((json.dumps(req) + "\n").encode()); await self.proc.stdin.drain()
                     r = json.loads(await asyncio.wait_for(self.proc.stdout.readline(), 30))
@@ -416,7 +456,8 @@ VDISPLAY = HERMES_HOME / "launchers" / "hermes-vdisplay.py"   # open-source virt
 # on/off = agent screen; screen-off/screen-on = main screen dark + user windows on the user screen (independent)
 # no "on": only the agent opens its own screen; the phone can only see and close it
 VD_OPS = {"status": ["status"], "off": ["off"], "screens": ["screens"], "screen-off": ["screen", "off"],
-          "screen-on": ["screen", "on"], "dim": ["screen", "dim"], "undim": ["screen", "undim"], "extend": ["mode", "extend"], "second-only": ["mode", "second-only"]}
+          "screen-on": ["screen", "on"], "dim": ["screen", "dim"], "undim": ["screen", "undim"], "extend": ["mode", "extend"], "second-only": ["mode", "second-only"],
+          "mode": ["mode"]}   # mode: POST {"w","h","hz"[,"session"]} sets the agent screen mode; without w/h/hz it reads it
 
 
 async def vdisplay_op(req: web.Request):
@@ -436,6 +477,18 @@ async def vdisplay_op(req: web.Request):
     env = dict(os.environ)
     if re.fullmatch(r"[\w.:-]{1,160}", sid):          # each phone chat drives its own session's agent screen
         env["HERMES_VDISPLAY_SESSION"] = sid
+    if req.match_info["op"] == "mode":   # agent screen resolution/refresh (same bounds as hermes-vdisplay MODE_LIMITS)
+        b = body if isinstance(body, dict) else {}
+        if any(k in b for k in ("w", "h", "hz")):
+            try:
+                w, h, hz = (int(b[k]) for k in ("w", "h", "hz"))
+                if isinstance(b["w"], bool) or not (320 <= w <= 7680 and 240 <= h <= 4320 and 1 <= hz <= 500):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                return web.json_response({"ok": False, "error": "mode needs integer w (320..7680), h (240..4320), hz (1..500)"}, status=400)
+            args = ["mode", f"{w}x{h}@{hz}"]
+        else:
+            args = ["mode"]
     disp = str((body or {}).get("display") or "")
     if req.match_info["op"] in ("dim", "undim") and disp:   # monitor power is global (SC_MONITORPOWER): no per-screen target
         return web.json_response({"ok": False, "error": "dim_is_global"}, status=400)
@@ -568,13 +621,13 @@ async def tabs_list(req: web.Request):
     return web.json_response([{"device": d, "profile": t.get("profile"), "id": t["id"]} for d, (_, tabs) in _TABS.items() for t in tabs])
 
 
-STATS = HERMES_HOME / "launchers" / "reply-stats.json"   # {session: {replyKey: [tokIn, tokOut, prefillTps, genTps]}} shared by every device
+REPLY_STATS = HERMES_HOME / "launchers" / "reply-stats.json"   # {session: {replyKey: [tokIn, tokOut, prefillTps, genTps]}} shared by every device
 _STATS_LOCK = threading.Lock()
 
 
 def _stats_load() -> dict:
     try:
-        return json.loads(STATS.read_text(encoding="utf-8"))
+        return json.loads(REPLY_STATS.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -606,7 +659,7 @@ async def stats_put(req: web.Request):
             cur.pop(next(iter(cur)))
         while len(allst) > 500:
             allst.pop(next(iter(allst)))
-        tmp = STATS.with_suffix(".tmp"); tmp.write_text(json.dumps(allst), encoding="utf-8"); os.replace(tmp, STATS)
+        tmp = REPLY_STATS.with_suffix(".tmp"); tmp.write_text(json.dumps(allst), encoding="utf-8"); os.replace(tmp, REPLY_STATS)
     return web.json_response({"ok": True})
 
 
@@ -2398,11 +2451,14 @@ async def ws_handler(req: web.Request):
                     await phone.close(code=1011, message=b"upstream connect failed")
                     return phone
 
+                inject = a.get("inject")
+
                 async def pump(src, dst, name):
                     try:
                         async for m in src:
                             if m.type == WSMsgType.TEXT:
-                                await asyncio.wait_for(dst.send_str(m.data), SEND_TIMEOUT)
+                                data = inject_profile(m.data, inject) if inject and src is phone else m.data
+                                await asyncio.wait_for(dst.send_str(data), SEND_TIMEOUT)
                             elif m.type == WSMsgType.BINARY:
                                 await asyncio.wait_for(dst.send_bytes(m.data), SEND_TIMEOUT)
                             elif m.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
@@ -2615,7 +2671,7 @@ async def _push_watch():
     backoff = 5
     while True:
         try:
-            a = await attach("default")
+            a = await _attach_slow("default")  # passive listener: keep the profile-bound socket (no requests to stamp)
             async with ClientSession() as s:
                 async with s.ws_connect(a["url"], protocols=a["protocols"], max_msg_size=0, heartbeat=25) as up:
                     backoff = 5

@@ -136,7 +136,18 @@ fun SessionsScreen(vm: ChatViewModel) {
         if (hid != dlgHost || prof != dlgProf) { dlgHost = hid; dlgProf = prof; sel = emptySet() }
         sel = if (key in sel) sel - key else sel + key; if (sel.isEmpty()) selMode = false
     }
-    androidx.activity.compose.BackHandler(selMode || reordering) { selMode = false; sel = emptySet(); reordering = false }
+    androidx.activity.compose.BackHandler((selMode || reordering) && LocalPaneFocused.current) { selMode = false; sel = emptySet(); reordering = false }
+    // Search (same as desktop): filters by title/preview/id across every host and profile; matching groups open.
+    var query by rememberSaveable { mutableStateOf("") }
+    val q = query.trim().lowercase()
+    val searching = q.isNotEmpty()
+    fun hit(si: SessionItem): Boolean = !searching ||
+        listOfNotNull(si.session.title, si.session.preview, si.session.id).any { it.lowercase().contains(q) }
+    // A project whose name or folder matches shows with all of its sessions.
+    fun pHit(p: Project): Boolean = searching && p.id != "__all" && !p.isHome &&
+        listOfNotNull(p.name, p.path).any { it.lowercase().contains(q) }
+    androidx.activity.compose.BackHandler(searching && !selMode && !reordering && LocalPaneFocused.current) { query = "" }
+    var recentOpen by rememberSaveable { mutableStateOf(true) }
     // Collapsed state per project; the active project (or Home) starts open.
     val open = remember { mutableStateMapOf<String, Boolean>() }
     if (pickingNewChat) NewChatPicker(vm) { pickingNewChat = false }
@@ -157,7 +168,7 @@ fun SessionsScreen(vm: ChatViewModel) {
             ChatTabs(vm, onList = true) } },
         floatingActionButton = { if (!selMode && !reordering) ExtendedFloatingActionButton(onClick = {
                 if (fabTarget == null || vm.c.needsNewChatPicker) pickingNewChat = true
-                else vm.c.newChatAt(fabTarget.first, fabTarget.second, fabTarget.third)
+                else vm.panes.inOther { vm.c.newChatAt(fabTarget.first, fabTarget.second, fabTarget.third) }
             }, icon = { Icon(Icons.Default.Add, null) },
             text = { Text(newChatLabel(vm, fabTarget)) }) },
         contentWindowInsets = WindowInsets(0)
@@ -168,11 +179,52 @@ fun SessionsScreen(vm: ChatViewModel) {
         PullToRefreshBox(isRefreshing = vm.c.loading, onRefresh = { vm.c.refreshAll(); vm.c.conn.refreshSessions() },
             modifier = Modifier.padding(pad).fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize()) {
+          item(key = "search", contentType = "search") {
+            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                placeholder = { Text(stringResource(R.string.search_sessions)) }, singleLine = true,
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, stringResource(R.string.cancel)) } },
+                textStyle = MaterialTheme.typography.bodyMedium)
+          }
+          if (vm.panes.showRecent && !searching) {
+            val recent = hostGroupsNow.flatMap { hg -> hg.profiles.flatMap { it.sessions } }
+                .sortedByDescending { it.session.lastActive ?: 0.0 }.take(vm.panes.recentCount)
+            if (recent.isNotEmpty()) {
+              item(key = "recent:h", contentType = "prof") {
+                Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 34.dp).height(androidx.compose.foundation.layout.IntrinsicSize.Min)
+                    .background(cs.surface).clickable { recentOpen = !recentOpen }.padding(end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(4.dp).fillMaxHeight().background(cs.tertiary))
+                    Icon(if (recentOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, Modifier.padding(start = 8.dp, end = 6.dp).size(18.dp))
+                    Text(stringResource(R.string.recent_chats), style = MaterialTheme.typography.titleSmall,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, color = cs.tertiary)
+                }
+                HorizontalDivider()
+              }
+              if (recentOpen) items(recent, key = { "recent:" + it.hostId + "|" + it.profile + "|" + it.session.id }, contentType = { "sess" }) { si ->
+                val s = si.session
+                val time = remember(s.lastActive, vm.c.clock) { s.lastActive?.let { Formats.fmtTime((it * 1000).toLong()) } ?: "" }
+                val hostName = vm.c.conn.registry.host(si.hostId)?.let { vm.c.conn.registry.displayName(it) } ?: si.hostId
+                val busyR = s.id in vm.c.busyIds(si.hostId, si.profile)
+                Row(Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                    .clickable { vm.panes.inOther { vm.c.openSession(si.hostId, si.profile, s.id, s.title) } }
+                    .padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text((if (busyR) "⏳ " else "") + (s.title ?: s.preview ?: s.id), style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(si.profile + " · " + hostName, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1)
+                    }
+                    Text(time + " · " + s.count, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1)
+                }
+              }
+            }
+          }
           // Host (parent) -> profile -> project -> session. Contract (chunk C): hostGroups, expandedHosts,
           // expandedProfiles keyed "hostId|profile", toggleHost, toggleProfile, openSession, busyIds, isSessPinned, setSessPinned.
           hostGroupsNow.forEach { hg ->
+            if (searching && hg.profiles.none { pg -> pg.sessions.any { hit(it) } || pg.projects.any { pHit(it) } }) return@forEach
             val hid = hg.host.id
-            val hOpen = hid in vm.c.expandedHosts
+            val hOpen = searching || hid in vm.c.expandedHosts
             val dim = if (hg.offline) 0.55f else 1f
             val activeHost = hid == vm.c.conn.registry.activeHostId
             item(key = "host:$hid", contentType = "host") {
@@ -181,13 +233,15 @@ fun SessionsScreen(vm: ChatViewModel) {
             if (hOpen) hg.profiles.forEach { pg ->
               val prof = pg.profile
               val pKey = hid + "|" + prof
-              val profOpen = pKey in vm.c.expandedProfiles
+              val profOpen = searching || pKey in vm.c.expandedProfiles
               val projsOf = pg.projects
               // This host+profile's own default project (stored per pair); no profile is special.
               val activeOf = vm.c.proj.loadSnap(prof, hid)?.third
               val gKey = listOf<Any?>(pg, activeOf, showArchived, pinsNow)
               val groups = groupMemo[pKey]?.takeIf { it.first == gKey }?.second
                   ?: sessGroupsOf(vm, hid, pg, activeOf, showArchived).also { groupMemo[pKey] = gKey to it }
+              val shown = if (!searching) groups else groups.map { (p, l) -> p to (if (pHit(p)) l else l.filter { hit(it) }) }.filter { it.second.isNotEmpty() || pHit(it.first) }
+              if (searching && shown.isEmpty()) return@forEach
               val busy = vm.c.busyIds(hid, prof)
               val live: Set<String> = vm.c.conn.connection(hid)?.liveKeys?.get(prof) ?: emptySet()
               item(key = "prof:$pKey", contentType = "prof") {
@@ -211,23 +265,23 @@ fun SessionsScreen(vm: ChatViewModel) {
                             DropdownMenuItem(text = { Text(stringResource(R.string.new_project)) }, leadingIcon = { Icon(Icons.Default.CreateNewFolder, null) },
                                 onClick = { menu = false; dlgHost = hid; dlgProf = prof; creating = true })
                             DropdownMenuItem(text = { Text(stringResource(R.string.new_chat_here)) }, leadingIcon = { Icon(Icons.Default.Add, null) },
-                                onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.c.proj.newChatIn(null, hid, prof) })
+                                onClick = { menu = false; vm.c.proj.enterProfile(prof, hid); dlgHost = hid; dlgProf = prof; vm.panes.inOther { vm.c.proj.newChatIn(null, hid, prof) } })
                             DropdownMenuItem(text = { Text(stringResource(R.string.reorder_profiles)) }, leadingIcon = { Icon(Icons.Default.DragHandle, null) },
                                 onClick = { menu = false; selMode = false; sel = emptySet(); reorderHid = hid; reordering = true })
                         } }
                 }
                 HorizontalDivider()
               }
-              if (profOpen) groups.forEach { (p, list) ->
+              if (profOpen) shown.forEach { (p, list) ->
                 val okey = pKey + ":" + p.id
-                val isOpen = p.id == "__all" || p.isHome || (open[okey] ?: false)
+                val isOpen = searching || p.id == "__all" || p.isHome || vm.c.projectOpen(hid, prof, p.id)
                 if (p.id != "__all" && !p.isHome) item(key = "h:" + okey, contentType = "proj") {
                     var menu by remember { mutableStateOf(false) }
                     val active = p.id == activeOf
                     val fabPicked = fabTarget == Triple(hid, prof, p.id)
                     Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp).height(androidx.compose.foundation.layout.IntrinsicSize.Min).alpha(dim)
                         .background(if (active || fabPicked) cs.primaryContainer else cs.surfaceContainerLow)
-                        .combinedClickable(onLongClick = { menu = true }) { open[okey] = !isOpen }.padding(start = 20.dp, end = 4.dp),
+                        .combinedClickable(onLongClick = { menu = true }) { vm.c.toggleProject(hid, prof, p.id) }.padding(start = 20.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.width(3.dp).fillMaxHeight().background(cs.secondary))
                         Icon(if (isOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, Modifier.padding(start = 4.dp, end = 6.dp).size(16.dp))
@@ -265,7 +319,7 @@ fun SessionsScreen(vm: ChatViewModel) {
                         .combinedClickable(onLongClick = { if (selMode) toggleSel(hid, prof, s.id) else menu = true },
                             onDoubleClick = { if (!selMode) { dlgHost = hid; dlgProf = prof; renaming = s } }) {
                             if (selMode) toggleSel(hid, prof, s.id)
-                            else vm.c.openSession(hid, prof, s.id, s.title) }
+                            else vm.panes.inOther { vm.c.openSession(hid, prof, s.id, s.title) } }
                         .padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         // context used/max sits in the indent column (left of the title), under profile > project
                         Box(Modifier.width(if (p.isHome) 56.dp else 72.dp).padding(end = 6.dp), contentAlignment = Alignment.CenterEnd) {

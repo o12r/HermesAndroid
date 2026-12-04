@@ -18,8 +18,10 @@ import kotlinx.coroutines.withContext
 
 /** Android shell around [ChatController] (all chat logic lives in :shared): lifecycle, Uri-based file access, launcher icon. */
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
-    private val store = SecureStore(app)
+    val store = SecureStore(app)
     val c = ChatController(store, AndroidPlatform(app, store), viewModelScope, Dispatchers.Main)
+    /** Landscape split view (two panes); inert in portrait. */
+    val panes = Panes(c, store)
     /** Scroll state of the tab row, shared by every screen so switching pages does not rebuild it. */
     val tabsState = LazyListState()
 
@@ -61,7 +63,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** Queue [text] in [chat] (sent when its running turn ends). */
     fun queueFrom(chat: Chat, text: String) { val t = text.trim(); if (t.isNotEmpty()) chat.queue.add(t) }
 
-    fun addAttachments(uris: List<Uri>) = c.pc.addAttachments(hostOr(""), uris.map { u -> { UriAttachment(getApplication(), u) } })
+    fun addAttachments(uris: List<Uri>, chat: Chat = c.cur) = c.pc.addAttachments(hostOr(chat.hostId), uris.map { u -> { UriAttachment(getApplication(), u) } }, chat)
 
     /** Attach button: each picked file is resolved to its phone path (off the main thread) and handed to [onPath] as a FILE: line; no path = a note, no copy. */
     fun stageFiles(uris: List<Uri>, onPath: (String) -> Unit) = viewModelScope.launch {
@@ -78,7 +80,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** A long paste, saved as cache/paste/paste.txt (paste-2.txt, … if taken) and attached like a picked file. */
-    fun attachPaste(text: String) = c.pc.addAttachments(hostOr(""), listOf({ PasteAttachment(getApplication(), text) }))
+    fun attachPaste(text: String, chat: Chat = c.cur) = c.pc.addAttachments(hostOr(chat.hostId), listOf({ PasteAttachment(getApplication(), text) }), chat)
 
     /** [hostId] = the host of the card / message the file belongs to (blank = the chat on screen's host). */
     suspend fun fsDownload(pcPath: String, name: String, hostId: String = ""): Uri = Uri.parse(c.pc.fsDownload(pcPath, name, hostId = hostOr(hostId)))

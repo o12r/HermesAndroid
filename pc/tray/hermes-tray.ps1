@@ -60,7 +60,7 @@ $script:AutoHotspot = Get-Setting "autoHotspot" $false
 $HsPs   = Join-Path $Launch "hotspot.ps1"
 $HsRes  = Join-Path $Launch "hotspot.result"
 
-# App icon = the phone app's launcher icon (black tile, white H) drawn as a PC monitor (stand + base) so the two differ.
+# Last-resort drawn icon, used only when hermes-relay.ico is missing or unreadable so the tray still starts.
 function New-BaseBitmap([int]$n) {
     $bmp = New-Object System.Drawing.Bitmap $n, $n
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode = "AntiAlias"; $g.TextRenderingHint = "AntiAliasGridFit"
@@ -112,21 +112,8 @@ $Icons = @{
     warn = New-StatusIcon ([System.Drawing.Color]::FromArgb(240, 180, 0))
     bad  = New-StatusIcon ([System.Drawing.Color]::FromArgb(230, 50, 50))
 }
-# Multi-size .ico for the shortcuts (PNG-in-ICO); point the existing Start-menu/desktop shortcuts at it.
-function Write-AppIco([string]$path) {
-    $sizes = 16, 32, 48, 256; $png = @()
-    foreach ($n in $sizes) { $b = New-BaseBitmap $n; $ms = New-Object System.IO.MemoryStream; $b.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $png += ,$ms.ToArray(); $b.Dispose() }
-    $o = New-Object System.IO.MemoryStream; $w = New-Object System.IO.BinaryWriter $o
-    $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$sizes.Count)
-    $off = 6 + 16 * $sizes.Count
-    for ($i = 0; $i -lt $sizes.Count; $i++) {
-        $n = $sizes[$i]; $w.Write([byte]($n % 256)); $w.Write([byte]($n % 256)); $w.Write([byte]0); $w.Write([byte]0)
-        $w.Write([uint16]1); $w.Write([uint16]32); $w.Write([uint32]$png[$i].Length); $w.Write([uint32]$off); $off += $png[$i].Length }
-    foreach ($b in $png) { $w.Write($b) }
-    [IO.File]::WriteAllBytes($path, $o.ToArray())
-}
 try {
-    if (Test-Path $RelayIco) { $Ico = $RelayIco } else { $Ico = Join-Path $Launch "hermes-tray.ico"; Write-AppIco $Ico }
+    $Ico = $RelayIco
     $sh = New-Object -ComObject WScript.Shell
     foreach ($l in (Join-Path ([Environment]::GetFolderPath("Programs")) "Hermes relay.lnk"), (Join-Path ([Environment]::GetFolderPath("Desktop")) "Hermes relay.lnk")) {
         if (Test-Path $l) { $s = $sh.CreateShortcut($l); if ($s.IconLocation -ne "$Ico,0") { $s.IconLocation = "$Ico,0"; $s.Save() } }

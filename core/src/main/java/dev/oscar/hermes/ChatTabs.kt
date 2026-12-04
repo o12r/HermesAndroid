@@ -97,12 +97,16 @@ fun HermesTopBar(vm: ChatViewModel, title: @Composable () -> Unit, nav: (@Compos
 
 /** Open chats as tabs: ⏳ = Hermes working, ✎ = unsent draft, × closes (the PC session is kept). */
 @Composable
-fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
+fun ChatTabs(vm: ChatViewModel, onList: Boolean = false, global: Boolean = false) {
+    // Global tab bar while split: only the single row drawn by AppShell shows; per-pane callers draw nothing.
+    if ((vm.panes.split && vm.panes.globalTabs) != global) return
     // Tabs replace the back button in a chat, so they show even for a single chat; ＋ goes to the session list.
     if (onList && vm.c.tabs.isEmpty()) return
-    val state = vm.tabsState
-    val pageScreen = vm.c.screen != Screen.Chat
-    val idx = vm.c.tabs.indexOfFirst { it === (vm.c.activePage ?: vm.c.cur) }
+    // Each split pane has its own tab row (scroll state) and highlights its own tab.
+    val ownState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val state = if (LocalPane.current != 0) ownState else vm.tabsState
+    val shownTab = if (global) (vm.c.activePage ?: vm.c.cur) else LocalPaneTab.current ?: (vm.c.activePage ?: vm.c.cur)
+    val idx = vm.c.tabs.indexOfFirst { it === shownTab }
     LaunchedEffect(idx) { if (idx >= 0 && state.layoutInfo.visibleItemsInfo.none { it.index == idx }) state.animateScrollToItem(idx) }
     val newChat = stringResource(R.string.new_chat)
     val reg = vm.c.conn.registry
@@ -115,7 +119,7 @@ fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
     androidx.compose.foundation.lazy.LazyRow(state = state, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
         items(vm.c.tabs.toList(), key = { tabKey(it) }) { c ->
-            val sel = if (c.page != null) c === vm.c.activePage else !pageScreen && c === vm.c.cur
+            val sel = c === shownTab
             val label = buildString {
                 // Several hosts open: the host name leads, so the same profile on two hosts reads differently.
                 if (multiHost && c.page == null) reg.host(c.hostId.ifEmpty { vm.c.activeHostId() })?.let { h -> append(reg.displayName(h).take(12)).append(" · ") }
@@ -130,7 +134,7 @@ fun ChatTabs(vm: ChatViewModel, onList: Boolean = false) {
             val dragging = dragKey == tabKey(c)
             Box(Modifier.zIndex(if (dragging) 1f else 0f).graphicsLayer { translationX = if (dragging) dragOff else 0f }) {
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalMinimumInteractiveComponentSize provides androidx.compose.ui.unit.Dp.Unspecified) {
-            InputChip(selected = sel, onClick = { if (!sel) vm.c.switchTo(c) },
+            InputChip(selected = sel, onClick = { if (global) { if (!sel) { if (c.page == "sessions") vm.c.switchTo(c) else vm.panes.inOther { vm.c.switchTo(c) } } } else if (!sel) vm.c.switchTo(c) },
                 leadingIcon = if (c.page != null) ({ Icon(vm.uiFeatures.firstNotNullOfOrNull { f -> f.pageIcon(c.page.orEmpty()) } ?: when (c.page) { "sessions" -> Icons.Default.Forum; "assets" -> Icons.Default.AttachFile; else -> Icons.Default.Settings }, null, Modifier.size(18.dp)) }) else ({ Box(Modifier.size(18.dp).background(MaterialTheme.colorScheme.secondaryContainer, androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
                     Text(c.profile.trim().take(1).uppercase().ifEmpty { "?" }, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = MaterialTheme.colorScheme.onSecondaryContainer) } }),
                 colors = InputChipDefaults.inputChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,

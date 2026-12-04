@@ -58,6 +58,12 @@ interface Store {
     /** Last opened chat as "hostId\tprofile\tprojectId" (projectId may be empty). Persisted by the platform; default = not kept. */
     fun lastOpenedRaw(): String? = null
     fun setLastOpenedRaw(v: String) {}
+    /** Open chat tabs, one per line "hostId, profile, id, title (tab-separated)", restored at start. Default = not kept. */
+    fun openTabsRaw(): String? = null
+    /** Settings > Appearance: how far the Sessions page is expanded at start (0 none, 1 hosts, 2 profiles, 3 projects). */
+    fun expandLevel(): Int = 1
+    fun setExpandLevel(v: Int) {}
+    fun setOpenTabsRaw(v: String) {}
 
     /** One global default thinking effort; used by a profile/chat with no effort of its own. "" = server default. */
     fun defaultEffort(): String = ""

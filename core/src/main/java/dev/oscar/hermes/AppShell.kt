@@ -59,6 +59,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -85,19 +86,20 @@ fun App(vm: ChatViewModel, recreate: () -> Unit) {
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
         HotfixBanner(vm)
         Banner(vm)
-        Box(Modifier.weight(1f)) { when (vm.c.screen) {
-            Screen.Settings -> SettingsScreen(vm, recreate)
-            Screen.Sessions -> SessionsScreen(vm)
-            Screen.Assets -> AssetsScreen(vm)
-            Screen.Chat -> ChatScreen(vm,
-                onOpenContextSettings = { vm.c.openSettingsSection("chat") },
-                onOpenModelSettings = { vm.c.openSettingsSection("model") })
-            Screen.Feature -> { val k = vm.c.activePage?.page.orEmpty(); vm.uiFeatures.firstOrNull { it.hasPage(k) }?.Page(vm, k) }
-        } }
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val landscape = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            SideEffect { vm.panes.fit = if (!landscape) 1 else (maxWidth / 240.dp).toInt().coerceIn(1, 3) }  // min 240dp per pane
+            LaunchedEffect(vm.panes.count, vm.panes.parked.toList(), vm.c.cur, vm.c.activePage, vm.c.tabs.size) { vm.panes.sync() }
+            if (vm.panes.split) Column(Modifier.fillMaxSize()) {
+                ChatTabs(vm, global = true)
+                Box(Modifier.weight(1f)) { SplitPanes(vm) { tab -> PaneContent(vm, tab, recreate) } }
+            }
+            else PaneContent(vm, vm.c.activePage ?: vm.c.cur, recreate)
+        }
     }
     UpdateDialog(vm)
     vm.uiFeatures.forEach { it.Overlay(vm) }
-    vm.c.proj.modelConfirm?.let { (msg, _) ->
+    vm.c.proj.modelConfirm?.let { (msg, _, _) ->
         AlertDialog(onDismissRequest = { vm.c.proj.confirmModel(false) }, title = { Text(stringResource(R.string.confirm_model_title)) },
             text = { Text(msg) },
             confirmButton = { TextButton({ vm.c.proj.confirmModel(true) }) { Text(stringResource(R.string.switch_anyway)) } },
@@ -109,45 +111,35 @@ fun App(vm: ChatViewModel, recreate: () -> Unit) {
             confirmButton = { TextButton({ vm.c.proj.answerCompress(true) }) { Text(stringResource(R.string.compress_now)) } },
             dismissButton = { TextButton({ vm.c.proj.answerCompress(false) }) { Text(stringResource(android.R.string.cancel)) } })
     }
-    vm.c.approval?.let { a ->
-        AlertDialog(onDismissRequest = {}, title = { Text(stringResource(R.string.approve_q)) },
+    // Approval / clarify of every chat on screen (one per pane in split view), each answered with its own chat.
+    vm.panes.shownChats().forEach { chat -> key(chat) { ChatDialogs(vm, chat) } }
+}
+
+/** One pane's tab: a page (sessions / settings / assets / feature page) or a chat. */
+@Composable
+private fun PaneContent(vm: ChatViewModel, tab: Chat?, recreate: () -> Unit) {
+    when (tab?.page) {
+        null -> ChatScreen(vm, tab ?: vm.c.cur,
+            onOpenContextSettings = { vm.c.openSettingsSection("chat") },
+            onOpenModelSettings = { vm.c.openSettingsSection("model") })
+        "sessions" -> SessionsScreen(vm)
+        "settings" -> SettingsScreen(vm, recreate)
+        "assets" -> AssetsScreen(vm)
+        else -> { val k = tab?.page.orEmpty(); vm.uiFeatures.firstOrNull { it.hasPage(k) }?.Page(vm, k) }
+    }
+}
+
+@Composable
+private fun ChatDialogs(vm: ChatViewModel, chat: Chat) {
+    val who = if (vm.panes.split) " · " + (chat.title ?: "") else ""
+    chat.approval?.let { a ->
+        AlertDialog(onDismissRequest = {}, title = { Text(stringResource(R.string.approve_q) + who) },
             text = { Column { if (a.description.isNotBlank()) Text(a.description); Spacer(Modifier.height(8.dp))
                 Text(a.command, fontFamily = FontFamily.Monospace) } },
             confirmButton = { Row { a.choices.filter { it != "deny" }.forEach { c ->
-                TextButton(onClick = { vm.c.msg.answerApproval(c) }) { Text(when (c) {
+                TextButton(onClick = { vm.c.msg.answerApproval(c, chat) }) { Text(when (c) {
                     "once" -> stringResource(R.string.approve_once); "session" -> stringResource(R.string.approve_session)
                     "always" -> stringResource(R.string.approve_always); else -> c }) } } } },
-            dismissButton = { OutlinedButton(onClick = { vm.c.msg.answerApproval("deny") }) { Text(stringResource(R.string.deny)) } })
-    }
-    vm.c.clarify?.let { c ->
-        val answers = remember(c.reqId) { mutableStateMapOf<String, String>() }
-        AlertDialog(onDismissRequest = {}, title = { Text(stringResource(R.string.hermes_asks)) },
-            text = { Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                c.questions.forEach { q ->
-                    Text(q.question)
-                    if (q.multi) {
-                        Text(stringResource(R.string.pick_any), style = MaterialTheme.typography.labelSmall)
-                        q.choices.forEach { ch ->
-                            val key = q.qid + "\u0000" + ch
-                            val on = answers[key] == "1"
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { answers[key] = if (on) "" else "1" }) {
-                                Checkbox(checked = on, onCheckedChange = { answers[key] = if (it) "1" else "" }); Text(ch) }
-                        }
-                        OutlinedTextField(answers[q.qid] ?: "", { answers[q.qid] = it },
-                            placeholder = { Text(stringResource(R.string.other)) }, modifier = Modifier.fillMaxWidth())
-                    } else {
-                        q.choices.forEach { ch -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { answers[q.qid] = ch }) {
-                            RadioButton(selected = answers[q.qid] == ch, onClick = { answers[q.qid] = ch }); Text(ch) } }
-                        OutlinedTextField(if (q.choices.contains(answers[q.qid])) "" else answers[q.qid] ?: "", { answers[q.qid] = it },
-                            placeholder = { Text(stringResource(if (q.choices.isEmpty()) R.string.answer else R.string.other)) }, modifier = Modifier.fillMaxWidth())
-                    }
-                } } },
-            confirmButton = { Button(onClick = { vm.c.msg.answerClarify(c.questions.associate { q ->
-                // Multi-select: Hermes takes a JSON array of the chosen labels (typed text, if any, is its own entry).
-                q.qid to if (!q.multi) (answers[q.qid] ?: "") else {
-                    val picked = q.choices.filter { answers[q.qid + "\u0000" + it] == "1" } + listOfNotNull(answers[q.qid]?.trim()?.ifBlank { null })
-                    if (picked.isEmpty()) "" else org.json.JSONArray(picked).toString()
-                } }) }) { Text(stringResource(R.string.submit)) } },
-            dismissButton = { TextButton(onClick = { vm.c.msg.answerClarify(null) }) { Text(stringResource(R.string.skip)) } })
+            dismissButton = { OutlinedButton(onClick = { vm.c.msg.answerApproval("deny", chat) }) { Text(stringResource(R.string.deny)) } })
     }
 }

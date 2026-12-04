@@ -202,9 +202,8 @@ function Add-TrayShortcuts {
         $s.TargetPath = Join-Path $env:WINDIR "System32\wscript.exe"
         $s.Arguments = "//B //Nologo `"$Launch\hermes-tray.vbs`""
         $s.WorkingDirectory = $Launch
-        $ico = Join-Path $Launch "hermes-relay.ico"   # copied by the tray step; the old tray-generated icon, then shell32, as fallbacks
-        if (-not (Test-Path $ico)) { $ico = Join-Path $Launch "hermes-tray.ico" }
-        $s.IconLocation = if (Test-Path $ico) { "$ico,0" } else { (Join-Path $env:WINDIR "System32\shell32.dll") + ",13" }
+        $ico = Join-Path $Launch "hermes-relay.ico"   # copied by the tray step
+        $s.IconLocation = "$ico,0"
         $s.Description = "Hermes relay tray (phone relay status, agent screen)"
         $s.Save()
     }

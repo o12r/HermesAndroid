@@ -92,9 +92,8 @@ private fun insertedText(before: String, after: String): String {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpenModelSettings: () -> Unit = {}) {
-    // The chat.draft is the current chat's draft, so typed text survives switching chats / going back.
-    val chat = vm.c.cur
+fun ChatScreen(vm: ChatViewModel, chat: Chat = vm.c.cur, onOpenContextSettings: () -> Unit = {}, onOpenModelSettings: () -> Unit = {}) {
+    // [chat] is the chat this pane shows (a split view has two); every read and action below goes to it, never to vm.c.cur.
     val list = remember(chat) { androidx.compose.foundation.lazy.LazyListState(if (chat.follow) 0 else chat.scrollIdx, if (chat.follow) 0 else chat.scrollOff) }
     // Picked files become FILE: lines in the draft (no chip).
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) vm.stageFiles(uris) { p -> chat.draft = FileStaging.withLine(chat.draft, p) } }
@@ -113,14 +112,14 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
     // A long paste asks first: (text before the paste, text after it). Decided via the dialog below, never re-asked.
     var pendingPaste by remember(chat) { mutableStateOf<Pair<String, String>?>(null) }
     val onDraftChange: (String) -> Unit = { new ->
-        if (vm.c.hotfix.attachments && !vm.c.streaming && new.length - chat.draft.length > PASTE_FILE_CHARS) pendingPaste = chat.draft to new
+        if (vm.c.hotfix.attachments && !chat.streaming && new.length - chat.draft.length > PASTE_FILE_CHARS) pendingPaste = chat.draft to new
         else chat.draft = new
     }
     LaunchedEffect(list, chat) { snapshotFlow { list.isScrollInProgress }.drop(1).collect { if (!it) follow = !list.canScrollForward } }
     // Remember where this chat was left (position + whether it was pinned to the bottom).
     LaunchedEffect(list, chat) {
         snapshotFlow { Triple(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset, follow) }.collect { (i, o, f) ->
-            if (vm.c.messages.isNotEmpty()) { chat.scrollIdx = i; chat.scrollOff = o; chat.follow = f }
+            if (chat.messages.isNotEmpty()) { chat.scrollIdx = i; chat.scrollOff = o; chat.follow = f }
         }
     }
     // Older turns load when the list nears the top. Prepended rows shift the first visible index by the count added, so
@@ -149,44 +148,48 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
     LaunchedEffect(chat) {
         var lastScroll = 0L
         snapshotFlow {
-            val m = vm.c.messages.lastOrNull()
-            Triple(vm.c.messages.size, m?.text?.length ?: 0, m?.steps?.size ?: 0)
+            val m = chat.messages.lastOrNull()
+            Triple(chat.messages.size, m?.text?.length ?: 0, m?.steps?.size ?: 0)
         }.collect { (size, _, _) ->
             if (size == 0) return@collect
-            if (vm.c.messages.lastOrNull()?.role == "user") follow = true
+            if (chat.messages.lastOrNull()?.role == "user") follow = true
             if (!follow) return@collect
-            if (!vm.c.streaming) { list.scrollToItem(size - 1); list.scrollBy(1_000_000f); kotlinx.coroutines.delay(60) }
+            if (!chat.streaming) { list.scrollToItem(size - 1); list.scrollBy(1_000_000f); kotlinx.coroutines.delay(60) }
             val now = android.os.SystemClock.uptimeMillis()
-            if (!vm.c.streaming || now - lastScroll >= 120) { lastScroll = now; list.scrollToItem(size - 1); list.scrollBy(1_000_000f) }
+            if (!chat.streaming || now - lastScroll >= 120) { lastScroll = now; list.scrollToItem(size - 1); list.scrollBy(1_000_000f) }
         }
     }
     Column(Modifier.fillMaxSize()) {
         HermesTopBar(vm, title = { Column(Modifier.horizontalScroll(rememberScrollState())) {
-                Text(vm.c.currentTitle ?: stringResource(if (vm.c.currentId == null) R.string.new_chat else R.string.chat), maxLines = 1, softWrap = false,
+                Text(chat.title ?: stringResource(if (chat.id == null) R.string.new_chat else R.string.chat), maxLines = 1, softWrap = false,
                     style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.combinedClickable(onDoubleClick = { if (vm.c.currentId != null) renamingTitle = true }) {})
+                    modifier = Modifier.combinedClickable(onDoubleClick = { if (chat.id != null) renamingTitle = true }) {})
                 val proj = vm.c.projectsOf(chat.hostId, chat.profile).find { p ->
-                    (chat.projectId != null && p.id == chat.projectId) || (vm.c.currentId != null && vm.c.currentId in p.sessionIds)
+                    (chat.projectId != null && p.id == chat.projectId) || (chat.id != null && chat.id in p.sessionIds)
                 }?.let { p -> if (p.isHome) stringResource(R.string.home) else p.name }
                 Text(listOfNotNull(chat.profile, proj).joinToString(" › "), style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary, maxLines = 1, softWrap = false)
             } }, onRefresh = { vm.c.conn.refreshChat() })
         if (renamingTitle) {
-            var t by remember(vm.c.currentId) { mutableStateOf(vm.c.currentTitle ?: "") }
+            var t by remember(chat.id) { mutableStateOf(chat.title ?: "") }
             AlertDialog(onDismissRequest = { renamingTitle = false }, title = { Text(stringResource(R.string.rename)) },
                 text = { OutlinedTextField(t, { t = it }, singleLine = true) },
-                confirmButton = { TextButton(onClick = { vm.c.currentId?.let { vm.c.msg.rename(Session(it, null, null, null, 0, null), t, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }, vm.c.cur.profile) }; renamingTitle = false }) { Text(stringResource(R.string.save)) } },
+                confirmButton = { TextButton(onClick = { chat.id?.let { vm.c.msg.rename(Session(it, null, null, null, 0, null), t, chat.hostId.ifEmpty { vm.c.activeHostId() }, chat.profile) }; renamingTitle = false }) { Text(stringResource(R.string.save)) } },
                 dismissButton = { TextButton(onClick = { renamingTitle = false }) { Text(stringResource(R.string.cancel)) } })
         }
         if (vm.c.conn.chatRefreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
+        // The focused chat's error is the global banner; the other pane's own error shows here.
+        if (vm.panes.split && chat !== vm.c.cur) chat.error?.let { err -> Text(err, Modifier.fillMaxWidth().clickable { chat.error = null }.padding(horizontal = 12.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error) }
         ChatTabs(vm)
         val jumpScope = rememberCoroutineScope()
         Box(Modifier.weight(1f).fillMaxWidth()) {
         PullToRefreshBox(isRefreshing = vm.c.conn.chatRefreshing, onRefresh = { vm.c.conn.refreshChat() }, modifier = Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
-            itemsIndexed(vm.c.messages, key = { _, m -> m.uid }) { i, m ->
+            itemsIndexed(chat.messages, key = { _, m -> m.uid }) { i, m ->
                 if (i > 0) HorizontalDivider(thickness = 0.5.dp, color = androidx.compose.ui.graphics.Color(0xFF9E9E9E).copy(alpha = 0.45f))
-                Bubble(m, vm, live = vm.c.streaming && i == vm.c.messages.lastIndex) }
+                Bubble(m, vm, live = chat.streaming && i == chat.messages.lastIndex) }
+            chat.clarify?.let { cl -> item(key = "clarify-${cl.reqId}") { Box(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) { ClarifyCard(vm, cl, chat) } } }
         }
         }
         if (chat.loadingOlder) Row(Modifier.align(Alignment.TopCenter).padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -194,33 +197,33 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.hist_loading_older), style = MaterialTheme.typography.labelSmall)
         }
-        if (!follow && list.canScrollForward && vm.c.messages.isNotEmpty())
+        if (!follow && list.canScrollForward && chat.messages.isNotEmpty())
             SmallFloatingActionButton(onClick = { follow = true
-                    jumpScope.launch { list.scrollToItem(vm.c.messages.lastIndex); list.scrollBy(1_000_000f) } },
+                    jumpScope.launch { list.scrollToItem(chat.messages.lastIndex); list.scrollBy(1_000_000f) } },
                 modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
                 Icon(Icons.Default.KeyboardArrowDown, stringResource(R.string.jump_newest)) }
         }
-        vm.c.status?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium) }
-        if (vm.c.streaming) LinearProgressIndicator(Modifier.fillMaxWidth())
+        chat.status?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium) }
+        if (chat.streaming) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (chat.readOnly) {
             Text("🔒 " + stringResource(R.string.task_readonly), Modifier.fillMaxWidth().padding(12.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             val task = vm.c.chats.flatMap { it.messages }.firstNotNullOfOrNull { m -> m.task?.takeIf { it.chat === chat } }
             if (task != null && task.status == "running" && task.kind != "bg" && task.ref.isNotBlank())
-                TextButton(onClick = { vm.c.msg.forceStop(task) }, Modifier.align(Alignment.CenterHorizontally)) {
+                TextButton(onClick = { vm.c.msg.forceStop(task, chat) }, Modifier.align(Alignment.CenterHorizontally)) {
                     Text(stringResource(R.string.force_stop), color = MaterialTheme.colorScheme.error) }
         }
         else {
         SlashSuggestions(vm, chat.draft) { chat.draft = it }
-        RuntimeChips(vm, onOpenContextSettings, onOpenModelSettings)
+        RuntimeChips(vm, chat, onOpenContextSettings, onOpenModelSettings)
         if (chat.queue.isNotEmpty()) Column(Modifier.padding(horizontal = 8.dp)) {
             chat.queue.toList().forEachIndexed { i, q -> InputChip(selected = false, onClick = { chat.queue.removeAt(i) },
                 label = { Text(stringResource(R.string.queued, q), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 trailingIcon = { Icon(Icons.Default.Close, stringResource(R.string.unqueue), Modifier.size(16.dp)) }) }
         }
         vm.c.pc.uploadStatus?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary) }
-        if (vm.c.attachments.isNotEmpty()) Row(Modifier.padding(horizontal = 8.dp)) {
-            vm.c.attachments.forEach { a -> InputChip(selected = false, onClick = { vm.c.attachments.remove(a) }, label = { Text(a.name, maxLines = 1) },
+        if (chat.attachments.isNotEmpty()) Row(Modifier.padding(horizontal = 8.dp)) {
+            chat.attachments.forEach { a -> InputChip(selected = false, onClick = { chat.attachments.remove(a) }, label = { Text(a.name, maxLines = 1) },
                 trailingIcon = { Icon(Icons.Default.Close, null, Modifier.size(16.dp)) }, modifier = Modifier.padding(end = 4.dp)) }
         }
         Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.Bottom) {
@@ -235,7 +238,7 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
             LaunchedEffect(imeVisible) { if (!imeVisible && !hasHardwareKeyboard && focused) focusManager.clearFocus() }
             OutlinedTextField(chat.draft, onDraftChange, Modifier.weight(1f).heightIn(max = half)
                     .onFocusChanged { focused = it.isFocused }.animateContentSize(),
-                placeholder = { Text(stringResource(if (vm.c.streaming) R.string.steer_hint else R.string.message_hint)) },
+                placeholder = { Text(stringResource(if (chat.streaming) R.string.steer_hint else R.string.message_hint)) },
                 minLines = if (focused) 5 else 1, maxLines = if (focused) Int.MAX_VALUE else 6,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
             if (full) androidx.compose.ui.window.Dialog(onDismissRequest = { full = false },
@@ -245,7 +248,7 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                         IconButton(onClick = { full = false }) { Icon(Icons.Default.CloseFullscreen, stringResource(R.string.collapse_editor)) }
                         Text(stringResource(R.string.expand_editor), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                         Button(onClick = { full = false; vm.sendFrom(chat, chat.draft); chat.draft = "" }, enabled = chat.draft.isNotBlank()) {
-                            Text(stringResource(if (vm.c.streaming) R.string.steer else R.string.send)) }
+                            Text(stringResource(if (chat.streaming) R.string.steer else R.string.send)) }
                     }
                     val fr = remember { androidx.compose.ui.focus.FocusRequester() }
                     OutlinedTextField(chat.draft, onDraftChange, Modifier.fillMaxWidth().weight(1f).focusRequester(fr),
@@ -259,30 +262,77 @@ fun ChatScreen(vm: ChatViewModel, onOpenContextSettings: () -> Unit = {}, onOpen
                     onDismissRequest = { pendingPaste = null; chat.draft = after },
                     title = { Text(stringResource(R.string.paste_title)) },
                     text = { Text(stringResource(R.string.paste_text)) },
-                    confirmButton = { TextButton(onClick = { pendingPaste = null; chat.draft = before; vm.attachPaste(pasted) }) { Text(stringResource(R.string.paste_attach)) } },
+                    confirmButton = { TextButton(onClick = { pendingPaste = null; chat.draft = before; vm.attachPaste(pasted, chat) }) { Text(stringResource(R.string.paste_attach)) } },
                     dismissButton = { TextButton(onClick = { pendingPaste = null; chat.draft = after }) { Text(stringResource(R.string.paste_keep)) } })
             }
             // Buttons stacked outside the field, on its right. Collapsed (one line): only send or stop.
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 val small = Modifier.size(40.dp)
                 // Buttons that would be disabled are hidden instead of shown greyed out.
-                if (vm.c.hotfix.attachments && !vm.c.streaming) IconButton(onClick = { if (FileStaging.hasAllFiles()) pickFiles.launch(arrayOf("*/*")) else showAllFiles = true }, small) {
+                if (vm.c.hotfix.attachments && !chat.streaming) IconButton(onClick = { if (FileStaging.hasAllFiles()) pickFiles.launch(arrayOf("*/*")) else showAllFiles = true }, small) {
                     Icon(Icons.Default.AttachFile, stringResource(R.string.attach)) }
                 if (focused) {
                     IconButton(onClick = { full = true }, small) { Icon(Icons.Default.OpenInFull, stringResource(R.string.expand_editor)) }
-                    if (vm.c.streaming) IconButton(onClick = { vm.c.msg.stop() }, small) { Icon(Icons.Default.Stop, stringResource(R.string.stop)) }
+                    if (chat.streaming) IconButton(onClick = { vm.c.msg.stop(chat) }, small) { Icon(Icons.Default.Stop, stringResource(R.string.stop)) }
                     // Queue: send after the running turn ends.
-                    if (vm.c.streaming && chat.draft.isNotBlank()) IconButton(onClick = { vm.queueFrom(chat, chat.draft); chat.draft = "" }, small) {
+                    if (chat.streaming && chat.draft.isNotBlank()) IconButton(onClick = { vm.queueFrom(chat, chat.draft); chat.draft = "" }, small) {
                         Icon(Icons.Default.Schedule, stringResource(R.string.queue)) }
-                } else if (vm.c.streaming) {
+                } else if (chat.streaming) {
                     // One line while streaming: stop only, no steer.
-                    IconButton(onClick = { vm.c.msg.stop() }, small) { Icon(Icons.Default.Stop, stringResource(R.string.stop)) }
+                    IconButton(onClick = { vm.c.msg.stop(chat) }, small) { Icon(Icons.Default.Stop, stringResource(R.string.stop)) }
                 }
                 // While Hermes works, Send steers the running turn instead of waiting (only when expanded).
-                if (chat.draft.isNotBlank() || (!vm.c.streaming && vm.c.attachments.isNotEmpty())) IconButton(onClick = { vm.sendFrom(chat, chat.draft); chat.draft = "" }, small) {
-                    Icon(Icons.AutoMirrored.Filled.Send, stringResource(if (vm.c.streaming) R.string.steer else R.string.send)) }
+                if (chat.draft.isNotBlank() || (!chat.streaming && chat.attachments.isNotEmpty())) IconButton(onClick = { vm.sendFrom(chat, chat.draft); chat.draft = "" }, small) {
+                    Icon(Icons.AutoMirrored.Filled.Send, stringResource(if (chat.streaming) R.string.steer else R.string.send)) }
             }
         }
+        }
+    }
+}
+
+/** Clarify request as an inline chat card (same as the desktop): radio / checkbox rows + "Other" field per question; Submit / Skip. */
+@Composable
+private fun ClarifyCard(vm: ChatViewModel, cl: Clarify, chat: Chat) {
+    val answers = remember(cl.reqId) { mutableStateMapOf<String, String>() }
+    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.hermes_asks), style = MaterialTheme.typography.titleSmall)
+            cl.questions.forEach { q ->
+                Text(q.question, style = MaterialTheme.typography.bodyMedium)
+                if (q.multi) {
+                    Text(stringResource(R.string.pick_any), style = MaterialTheme.typography.labelSmall)
+                    q.choices.forEach { ch ->
+                        val key = q.qid + " " + ch
+                        val on = answers[key] == "1"
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { answers[key] = if (on) "" else "1" }) {
+                            Checkbox(checked = on, onCheckedChange = { answers[key] = if (it) "1" else "" }); Text(ch)
+                        }
+                    }
+                    OutlinedTextField(answers[q.qid] ?: "", { answers[q.qid] = it },
+                        placeholder = { Text(stringResource(R.string.other)) }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    q.choices.forEach { ch ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { answers[q.qid] = ch }) {
+                            RadioButton(selected = answers[q.qid] == ch, onClick = { answers[q.qid] = ch }); Text(ch)
+                        }
+                    }
+                    OutlinedTextField(if (q.choices.contains(answers[q.qid])) "" else answers[q.qid] ?: "", { answers[q.qid] = it },
+                        placeholder = { Text(stringResource(if (q.choices.isEmpty()) R.string.answer else R.string.other)) }, modifier = Modifier.fillMaxWidth())
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(onClick = {
+                    vm.c.msg.answerClarify(cl.questions.associate { q ->
+                        // Multi-select: Hermes takes a JSON array of the chosen labels (typed text is its own entry).
+                        q.qid to if (!q.multi) (answers[q.qid] ?: "") else {
+                            val picked = q.choices.filter { answers[q.qid + " " + it] == "1" } +
+                                listOfNotNull(answers[q.qid]?.trim()?.ifBlank { null })
+                            if (picked.isEmpty()) "" else org.json.JSONArray(picked).toString()
+                        }
+                    }, chat)
+                }) { Text(stringResource(R.string.submit)) }
+                TextButton(onClick = { vm.c.msg.answerClarify(null, chat) }) { Text(stringResource(R.string.skip)) }
+            }
         }
     }
 }

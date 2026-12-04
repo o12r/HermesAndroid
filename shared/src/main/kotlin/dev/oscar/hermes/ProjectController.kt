@@ -92,34 +92,32 @@ class ProjectController(val hub: ChatController) {
      * session, so the chip only changes once the PC confirms. A not-yet-created chat keeps the pick locally; it goes
      * out with the first prompt.
      */
-    fun chooseModel(key: String) {
-        val c = hub.cur
+    fun chooseModel(key: String, c: Chat = hub.cur) {
         store.setModelFor(c.hostId, key)     // host-wide: no profile
-        if (c.id == null || c.createdHere && c.serverModel == null) { hub.model = key; return }
+        if (c.id == null || c.createdHere && c.serverModel == null) { c.model = key; return }
         val m = key.substringAfter('|', "").ifBlank { null }
         val pr = key.substringBefore('|', "").ifBlank { null }
         val payload = JSONObject().put("model", m ?: "reset")
         if (m != null && pr != null) payload.put("provider", pr)
         switchOnPc(c, "model", payload)
     }
-    fun chooseEffort(e: String) {
-        val c = hub.cur
+    fun chooseEffort(e: String, c: Chat = hub.cur) {
         store.setEffortFor(c.hostId, e)     // host-wide: no profile
-        if (c.id == null || c.createdHere && c.serverModel == null) { hub.effort = e; return }
+        if (c.id == null || c.createdHere && c.serverModel == null) { c.effort = e; return }
         switchOnPc(c, "reasoning", JSONObject().put("effort", e.ifBlank { JSONObject.NULL }))
     }
 
     /** A guarded model pick the PC wants confirmed: (message, payload to resend with its confirm token). */
-    var modelConfirm by mutableStateOf<Pair<String, JSONObject>?>(null)
+    var modelConfirm by mutableStateOf<Triple<String, JSONObject, Chat>?>(null)
     /** Set when a model switch left the chat's context above the new window: the UI offers to compress. */
     var compressAsk by mutableStateOf<Chat?>(null)
     fun answerCompress(yes: Boolean) {
         val c = compressAsk ?: return; compressAsk = null
-        if (yes && c === hub.cur) hub.msg.compressChat("")
+        if (yes) hub.msg.compressChat("", c)
     }
     fun confirmModel(yes: Boolean) {
         val p = modelConfirm ?: return; modelConfirm = null
-        if (yes) switchOnPc(hub.cur, "model", p.second)
+        if (yes) switchOnPc(p.third, "model", p.second)
     }
 
     /** Model/effort pick as the PC's revision-fenced session.mutate (what the desktop does), then re-read the session. */
@@ -131,8 +129,8 @@ class ProjectController(val hub: ChatController) {
             val r = hub.msg.mutate(op, payload, c)
             if (r.optString("status") == "confirmation_required" || r.optBoolean("confirm_required")) {
                 val token = r.optString("confirm")
-                modelConfirm = r.optString("confirm_message").ifBlank { s(Str.confirm_model) } to
-                    JSONObject(payload.toString()).put("confirm", token)
+                modelConfirm = Triple(r.optString("confirm_message").ifBlank { s(Str.confirm_model) },
+                    JSONObject(payload.toString()).put("confirm", token), c)
             } else (r.optString("note").ifBlank { r.optString("warning") }).ifBlank { null }?.let { c.messages.add(UiMsg("system", it)) }
             syncFromPc(g, c, sid)
             if (op == "model" && modelConfirm == null) runCatching {
@@ -140,7 +138,7 @@ class ProjectController(val hub: ChatController) {
                 if (c.ctxMax > 0 && c.ctxUsed > c.ctxMax) compressAsk = c
             }
         } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { hub.error = s(Str.switch_failed) + ": " + (e.message ?: e.javaClass.simpleName)
+        } catch (e: Exception) { hub.error = s(Str.switch_failed) + ": " + (e.message ?: e.javaClass.simpleName); c.error = hub.error
             runCatching { syncFromPc(hub.conn.gatewayFor(c.hostId, c.profile), c, c.liveId ?: return@runCatching) }
         } finally { switching = false }
     }

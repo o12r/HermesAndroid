@@ -127,7 +127,8 @@ class MessageController(val hub: ChatController) {
             val o = a.optJSONObject(i) ?: return@mapNotNull null
             val steps = o.optJSONArray("s")?.let { s -> (0 until s.length()).mapNotNull { j ->
                 s.optJSONObject(j)?.let { so -> Step(kind = so.optString("k"), name = so.optString("n"), detail = so.optString("d"),
-                    output = if (so.has("o")) so.getString("o") else null, toolId = if (so.has("id")) so.getString("id") else null) }
+                    output = if (so.has("o")) so.getString("o") else null, toolId = if (so.has("id")) so.getString("id") else null,
+                    clarify = so.optJSONArray("c")?.let { ca -> (0 until ca.length()).mapNotNull { x -> ca.optJSONObject(x)?.let { ClarifyAns(it.optString("q"), if (it.has("a")) it.getString("a") else null) } } }) }
             } } ?: emptyList()
             UiMsg(role = o.optString("r"), text = o.optString("t"), id = if (o.has("i")) o.getInt("i") else null, steps = steps,
                 ts = o.optLong("ts"), raw = if (o.has("raw")) o.getString("raw") else null,
@@ -151,7 +152,8 @@ class MessageController(val hub: ChatController) {
             m.prefillTps?.let { o.put("pt", it.toDouble()) }; m.genTps?.let { o.put("gt", it.toDouble()) }
             if (m.steps.isNotEmpty()) o.put("s", JSONArray(m.steps.take(TX_STEPS).map { st ->
                 JSONObject().put("k", st.kind).put("n", st.name).put("d", st.detail.take(TX_STEP_CHARS)).also { so ->
-                    st.output?.let { so.put("o", it.take(TX_STEP_CHARS)) }; st.toolId?.let { so.put("id", it) } } }))
+                    st.output?.let { so.put("o", it.take(TX_STEP_CHARS)) }; st.toolId?.let { so.put("id", it) }
+                    st.clarify?.let { cl -> so.put("c", JSONArray(cl.map { x -> JSONObject().put("q", x.question).also { xo -> x.answer?.let { a -> xo.put("a", a) } } })) } } }))
             a.put(o)
         }
         val json = a.toString()
@@ -240,7 +242,7 @@ class MessageController(val hub: ChatController) {
         c.projectId = project?.id
         hub.cur = c; hub.addTab(c)
         hub.setLastOpened(h, p, c.projectId)
-        hub.proj.newChatCwd = null; hub.proj.newChatNone = false; hub.attachments.clear(); hub.activePage = null
+        hub.proj.newChatCwd = null; hub.proj.newChatNone = false; c.attachments.clear(); hub.activePage = null
     }
 
     suspend fun loadMessages(id: String) { if (hub.cur.id == id) loadMessagesInto(hub.cur) }
@@ -358,15 +360,15 @@ class MessageController(val hub: ChatController) {
         try { hub.apiFor(hostId, prof).delete(s.id); hub.chats.removeAll { it.profile == prof && it.hostId == hostId && it.id == s.id }; hub.tabs.removeAll { it.profile == prof && it.hostId == hostId && it.id == s.id }; if (hub.cur.id == s.id && hub.cur.profile == prof && hub.cur.hostId.ifEmpty { hub.activeHostId() } == hostId) newChat(hostId); hub.conn.refreshSessions() } catch (e: Exception) { hub.conn.fail(e) } }
 
     // ---------- sending ----------
-    fun send(text: String) {
+    fun send(text: String, c: Chat = hub.cur) {
         val t = text.trim()
-        if (t.startsWith("/") && hub.attachments.isEmpty()) { slash(t); return }
-        if (hub.streaming && t.isNotEmpty()) { steer(t); return }
-        sendMessage(text, hub.attachments.toList()); hub.attachments.clear()
+        if (t.startsWith("/") && c.attachments.isEmpty()) { slash(t, c); return }
+        if (c.streaming && t.isNotEmpty()) { steer(t, c); return }
+        sendMessage(text, c.attachments.toList(), c); c.attachments.clear()
     }
 
     /** App-side commands first (model/think/profile/... need the phone UI); everything else runs on Hermes. */
-    fun slash(t: String) {
+    fun slash(t: String, c: Chat = hub.cur) {
         val cmd = t.substringBefore(' ').drop(1).lowercase()
         val arg = t.substringAfter(' ', "").trim()
         when (cmd) {
@@ -375,38 +377,36 @@ class MessageController(val hub: ChatController) {
                 val opts = hub.proj.modelOptions?.choices.orEmpty()
                 val hit = if (arg == "default") "" else opts.firstOrNull { it.model.equals(arg, true) || it.key.equals(arg, true) }?.key
                     ?: opts.firstOrNull { it.model.contains(arg, true) }?.key
-                if (hit == null) note(s(Str.note_no_model, arg)) else { hub.proj.chooseModel(hit); note(s(Str.note_model, hub.proj.modelLabel())) }
+                if (hit == null) note(s(Str.note_no_model, arg)) else { hub.proj.chooseModel(hit, c); note(s(Str.note_model, hub.proj.modelLabel())) }
             }
             "think", "thinking", "effort" -> {
                 val e = if (arg == "default") "" else arg.lowercase()
                 if (e !in Store.EFFORTS) note(s(Str.note_levels, Store.EFFORTS.drop(1).joinToString(", ")))
-                else { hub.proj.chooseEffort(e); note(s(Str.note_thinking, e.ifBlank { s(Str.default_) })) }
+                else { hub.proj.chooseEffort(e, c); note(s(Str.note_thinking, e.ifBlank { s(Str.default_) })) }
             }
-            "stop" -> stop()
+            "stop" -> stop(c)
             "profile" -> if (arg in hub.conn.profileNames()) hub.openSession(hub.activeHostId(), arg, null) else note(s(Str.note_profiles, hub.conn.profileNames().joinToString(", ")))
             "sessions" -> { hub.openPage("sessions") }
             "delete" -> {
-                val c = hub.cur   // captured once: the chat the command was typed in
                 val id = c.id
                 val hostId = c.hostId
                 if (id == null) note(s(Str.note_no_delete))
                 else if (arg != "confirm") note(s(Str.note_delete_confirm))
                 else scope.launch { try { hub.apiFor(hostId, c.profile).delete(id); newChat(hostId, c.profile); hub.openPage("sessions") } catch (e: Exception) { hub.conn.fail(e) } }
             }
-            "new" -> { newChat(); if (arg.isNotBlank()) sendMessage(arg, emptyList()) }
+            "new" -> { newChat(); if (arg.isNotBlank()) sendMessage(arg, emptyList(), hub.cur) }
             "retry" -> { val l = lastSent; if (l == null) note(s(Str.note_nothing_retry)) else {
-                val cont = agentWorkedAfter(hub.cur, hub.cur.messages.indexOfLast { it.role == "user" })
-                sendMessage(if (cont) s(Str.continue_msg) else l.first, if (cont) emptyList() else l.second) } }
+                val cont = agentWorkedAfter(c, c.messages.indexOfLast { it.role == "user" })
+                sendMessage(if (cont) s(Str.continue_msg) else l.first, if (cont) emptyList() else l.second, c) } }
             // Like the desktop: these are session mutations, not slash.exec commands.
-            "compress" -> compressChat(arg)
-            "branch", "fork" -> branchWhole(arg)
-            else -> if (hub.hotfix.serverSlash) serverSlash(t) else note(s(Str.err_desktop_only, t))
+            "compress" -> compressChat(arg, c)
+            "branch", "fork" -> branchWhole(arg, c)
+            else -> if (hub.hotfix.serverSlash) serverSlash(t, c) else note(s(Str.err_desktop_only, t))
         }
     }
 
     /** /compress [focus]: summarise older context into a continuation session (Hermes moves this chat to it). */
-    fun compressChat(focus: String) {
-        val c = hub.cur   // the chat the command was typed in: its result, reload and alert all go to this chat
+    fun compressChat(focus: String, c: Chat = hub.cur) {
         if (c.id == null) { noteIn(c, s(Str.note_nothing_to_compress)); return }
         if (c.streaming) { noteIn(c, s(Str.move_busy)); return }
         c.messages.add(UiMsg("user", "/compress" + if (focus.isNotBlank()) " $focus" else ""))
@@ -448,8 +448,7 @@ class MessageController(val hub: ChatController) {
         }
     }
 
-    fun serverSlash(t: String) = scope.launch {
-        val c = hub.cur   // captured now: the reply goes into this chat even if another is opened meanwhile
+    fun serverSlash(t: String, c: Chat = hub.cur) = scope.launch {
         c.messages.add(UiMsg("user", t))
         try {
             val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
@@ -473,13 +472,13 @@ class MessageController(val hub: ChatController) {
 
     /** Red ! menu: send a failed message again / drop it. Edit = put its text back via [editFailed]. */
     fun agentWorkedAfter(c: Chat, idx: Int) = hub.engine.agentWorkedAfter(c, idx)
-    fun resendFailed(m: UiMsg) {
-        val cont = agentWorkedAfter(hub.cur, hub.cur.messages.indexOfFirst { it.uid == m.uid })
-        hub.cur.messages.removeAll { it.uid == m.uid }
-        sendMessage(if (cont) s(Str.continue_msg) else m.resend ?: m.text, emptyList())
+    fun resendFailed(m: UiMsg, c: Chat = hub.cur) {
+        val cont = agentWorkedAfter(c, c.messages.indexOfFirst { it.uid == m.uid })
+        c.messages.removeAll { it.uid == m.uid }
+        sendMessage(if (cont) s(Str.continue_msg) else m.resend ?: m.text, emptyList(), c)
     }
-    fun deleteFailed(m: UiMsg) { hub.cur.messages.removeAll { it.uid == m.uid } }
-    fun editFailed(m: UiMsg, newText: String) { hub.cur.messages.removeAll { it.uid == m.uid }; if (newText.isNotBlank()) sendMessage(newText, emptyList()) }
+    fun deleteFailed(m: UiMsg, c: Chat = hub.cur) { c.messages.removeAll { it.uid == m.uid } }
+    fun editFailed(m: UiMsg, newText: String, c: Chat = hub.cur) { c.messages.removeAll { it.uid == m.uid }; if (newText.isNotBlank()) sendMessage(newText, emptyList(), c) }
 
     fun dropEmpty(c: Chat = hub.cur) = hub.engine.dropEmpty(c)
     fun updateLast(c: Chat, f: (UiMsg) -> UiMsg) = hub.engine.updateLast(c, f)
@@ -515,11 +514,11 @@ class MessageController(val hub: ChatController) {
         }
     }
 
-    fun answerApproval(choice: String) = hub.engine.answerApproval(choice)
-    fun answerClarify(answers: Map<String, String>?) = hub.engine.answerClarify(answers)
+    fun answerApproval(choice: String, c: Chat = hub.cur) = hub.engine.answerApproval(choice, c)
+    fun answerClarify(answers: Map<String, String>?, c: Chat = hub.cur) = hub.engine.answerClarify(answers, c)
 
     suspend fun submit(g: GatewayWs, sid: String, text: String, atts: List<Attachment>, c: Chat = hub.cur) = hub.engine.submit(g, sid, text, atts, c)
-    fun steer(t: String) = hub.engine.steer(t)
-    fun stop() = hub.engine.stop()
+    fun steer(t: String, c: Chat = hub.cur) = hub.engine.steer(t, c)
+    fun stop(c: Chat = hub.cur) = hub.engine.stop(c)
 
 }

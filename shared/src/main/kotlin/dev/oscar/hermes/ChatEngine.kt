@@ -16,6 +16,8 @@ import org.json.JSONObject
 interface EngineHost {
     val chats: List<Chat>
     val cur: Chat
+    /** True when [c] is on screen (the current chat or a split pane). */
+    fun isVisible(c: Chat): Boolean = c === cur
     val screen: Screen
     var error: String?
     val platform: Platform
@@ -83,7 +85,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val c = if (sid.isEmpty()) (if (host.cur.hostId == hostId && host.cur.profile == prof) host.cur else return)
             else host.chats.find { it.hostId == hostId && it.profile == prof && (it.liveId == sid || it.id == sid) } ?: return
         lastEventAt[c] = System.currentTimeMillis()
-        val away = !platform.visible || c !== host.cur          // not looking at this chat
+        val away = !platform.visible || !host.isVisible(c)          // not looking at this chat
         val name = c.title ?: host.s(Str.chat)
         if (type == "tool.complete" || type == "message.complete") kickProcPoll(c)   // a command may have started a background process
         when (type) {
@@ -146,14 +148,14 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 if (away && text.isNotBlank()) {
                     val title = host.s(Str.n_reply_done, name)
                     // Background: notification with an inline Reply box (Android). Foreground on another chat: the plain alert.
-                    if (platform.visible) host.alert(title, text, force = c !== host.cur, profile = c.profile, session = c.id, kind = "reply")
+                    if (platform.visible) host.alert(title, text, force = !host.isVisible(c), profile = c.profile, session = c.id, kind = "reply")
                     else platform.notifyReply(c.profile, c.id.orEmpty(), title, text)
                 }
                 c.streaming = false; c.localTurnAt = 0L; c.status = null; c.dropped = false; dropEmpty(c)
                 if (takeDeferredReload(c)) host.reloadTranscript(c)
-                if (c !== host.cur || host.screen != Screen.Chat) c.unread = true
+                if (!host.isVisible(c) || host.screen != Screen.Chat) c.unread = true
                 scope.launch { host.refreshIds(c) }
-                if (p.optString("outcome") !in setOf("", "completed") && c === host.cur) host.error = "Turn ended: ${p.optString("outcome")}"
+                if (p.optString("outcome") !in setOf("", "completed") && host.isVisible(c)) { host.error = "Turn ended: ${p.optString("outcome")}"; c.error = host.error }
                 if (c.title == null) host.refreshSessions()
                 if (p.optString("outcome") in setOf("", "completed")) host.drainQueue(c)   // stopped: keep the queue
             }
@@ -161,13 +163,13 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 val ch = p.optJSONArray("choices")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: listOf("once", "deny")
                 c.approval = Approval(p.optString("prompt_id"), p.optString("command"), p.optString("description"), ch,
                     p.optInt("execution_generation", c.generation))
-                if (away) host.alert(host.s(Str.n_approval) + " · " + name, p.optString("command"), force = c !== host.cur, profile = c.profile, session = c.id, kind = "approval")
+                if (away) host.alert(host.s(Str.n_approval) + " · " + name, p.optString("command"), force = !host.isVisible(c), profile = c.profile, session = c.id, kind = "approval")
             }
             "clarify.request" -> {
                 val ch = p.optJSONArray("choices")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
                 c.clarify = Clarify(p.optString("prompt_id"), listOf(ClarifyQ("q", p.optString("question"), ch, p.optBoolean("multi_select") && ch.isNotEmpty())),
                     p.optInt("execution_generation", c.generation))
-                if (away) host.alert(host.s(Str.n_clarify) + " · " + name, p.optString("question"), force = c !== host.cur, profile = c.profile, session = c.id, kind = "clarify")
+                if (away) host.alert(host.s(Str.n_clarify) + " · " + name, p.optString("question"), force = !host.isVisible(c), profile = c.profile, session = c.id, kind = "clarify")
             }
             // Answered here or on the PC: the question's notification is stale either way.
             "approval.settled" -> { if (c.approval?.reqId == p.optString("prompt_id")) c.approval = null; platform.clearAlerts(c.id, "approval") }
@@ -179,7 +181,8 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 c.streaming = false; c.localTurnAt = 0L; c.status = null; dropEmpty(c); c.messages.add(UiMsg("system", "⚠ $msg"))
                 if (takeDeferredReload(c)) host.reloadTranscript(c)
                 if (c === host.cur) host.error = msg
-                if (away) host.alert(host.s(Str.n_error) + " · " + name, msg, force = c !== host.cur, profile = c.profile, session = c.id) }
+                c.error = msg
+                if (away) host.alert(host.s(Str.n_error) + " · " + name, msg, force = !host.isVisible(c), profile = c.profile, session = c.id) }
         }
     }
 
@@ -228,7 +231,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 if (body.isNotBlank()) roAppend(ro) { m -> m.copy(text = body, steps = m.steps + Step("text", "", body)) }
                 ro.streaming = false
                 taskChats.remove(tk)   // the task is finished: no more events; the card keeps the transcript
-                if (ro !== host.cur) ro.unread = true }
+                if (!host.isVisible(ro)) ro.unread = true }
         }
         val card = UiMsg("task", ro.title ?: "", uid = "task:" + System.identityHashCode(ro), task = TaskInfo(key, if (bg) "bg" else "sa", status, started, ended, ro, ref = ref))
         val i = c.messages.indexOfFirst { it.uid == card.uid }
@@ -248,7 +251,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
                 } else {
                     withTimeout(8000) { host.gatewayCallOf(c, "subagent.interrupt", JSONObject().put("session_id", sid).put("subagent_id", t.ref)) }.optBoolean("found", false)
                 }
-            }.onFailure { if (c === host.cur) host.error = host.s(Str.stop_failed, it.message ?: "?") }.getOrDefault(false)
+            }.onFailure { val m = host.s(Str.stop_failed, it.message ?: "?"); c.error = m; if (c === host.cur) host.error = m }.getOrDefault(false)
             if (killed) markStopped(c, t)
             if (t.kind == "proc") runCatching { pollProcs(c, sid) }   // the process row now reports its exit
         }
@@ -268,7 +271,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     fun kickProcPoll(c: Chat) {
         if (c.readOnly || c.liveId == null || !host.paired || procJobs[c]?.isActive == true) return
         procJobs[c] = scope.launch {
-            while (platform.visible && c === host.cur) {
+            while (platform.visible && host.isVisible(c)) {
                 val sid = c.liveId ?: break
                 if (!runCatching { pollProcs(c, sid) }.getOrDefault(false) && !c.streaming) break   // keep looking while a turn runs: the process may not exist yet
                 delay(3000)
@@ -412,7 +415,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         !c.ownTurnLive() && System.currentTimeMillis() - (lastEventAt[c] ?: 0L) > STALE_SEND_MS
 
     /** Shows a refused send: the error bar when [c] is on screen, else a note in its transcript. */
-    private fun blocked(c: Chat, msg: String) { if (c === host.cur) host.error = msg else c.messages.add(UiMsg("system", msg)) }
+    private fun blocked(c: Chat, msg: String) { c.error = msg; if (c === host.cur) host.error = msg else c.messages.add(UiMsg("system", msg)) }
 
     /** While [c] streams, look every 15 s. After [STALL_MS] without a gateway event, ask the gateway (session.resume) whether a turn still runs;
      *  when it says idle the flag is cleared. A gateway that does not answer leaves the flag alone (the connection layer handles drops). */
@@ -460,6 +463,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     }
 
     suspend fun submit(g: GatewayWs, sid: String, text: String, atts: List<Attachment>, c: Chat, submissionId: String = UUID.randomUUID().toString()) {
+        c.error = null
         if (c === host.cur) host.error = null
         c.localTurnAt = System.currentTimeMillis(); c.streaming = true; c.status = null
         lastEventAt[c] = System.currentTimeMillis(); armWatchdog(c)
@@ -483,15 +487,20 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
     /** The chat holding a pending request: the current chat first, else the chat that raised it (its alert may have opened it). */
     private fun pendingOwner(pending: (Chat) -> Boolean): Chat? = (listOf(host.cur) + host.chats).firstOrNull(pending)
 
-    fun answerApproval(choice: String) {
-        val c = pendingOwner { it.approval != null } ?: return
+    fun answerApproval(choice: String, chat: Chat = host.cur) {
+        val c = chat.takeIf { it.approval != null } ?: pendingOwner { it.approval != null } ?: return
         val a = c.approval ?: return; c.approval = null; host.platform.clearAlerts(c.id, "approval")
         scope.launch { runCatching { host.gatewayOf(c).call("approval.respond", JSONObject().put("session_id", c.liveId)
             .put("execution_generation", a.gen).put("prompt_id", a.reqId).put("choice", choice)) }.onFailure { host.fail(it) } }
     }
-    fun answerClarify(answers: Map<String, String>?) {
-        val chat = pendingOwner { it.clarify != null } ?: return
+    fun answerClarify(answers: Map<String, String>?, target: Chat = host.cur) {
+        val chat = target.takeIf { it.clarify != null } ?: pendingOwner { it.clarify != null } ?: return
         val c = chat.clarify ?: return; chat.clarify = null; host.platform.clearAlerts(chat.id, "clarify")
+        // Keep the answered card in the turn it belongs to: it replaces the clarify tool step (or is appended when none came in yet).
+        val done = Step("clarify", "clarify", "", null, null, c.questions.map { q -> ClarifyAns(q.question, Steps.answerText(answers?.get(q.qid))) })
+        updateLast(chat) { m ->
+            val k = m.steps.indexOfLast { it.kind == "tool" && it.name == "clarify" && it.output == null }
+            m.copy(steps = if (k >= 0) m.steps.toMutableList().also { it[k] = done.copy(toolId = it[k].toolId) } else m.steps + done) }
         // clarify.respond params are strict (extra="forbid"): only session_id, execution_generation, prompt_id, answer. Empty answer = skipped.
         val all = answers.orEmpty()
         scope.launch { runCatching { host.gatewayOf(chat).call("clarify.respond", JSONObject().put("session_id", chat.liveId)
@@ -501,8 +510,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
 
 
     /** Inject text into the running turn (Hermes sees it with the next tool result) without interrupting. */
-    fun steer(t: String) {
-        val c = host.cur
+    fun steer(t: String, c: Chat = host.cur) {
         // FILE: lines need the upload step first: send as a normal message, or queue behind the running turn.
         if (Internal.filePaths(t).isNotEmpty()) { if (c.streaming) { c.queue.add(t); c.status = host.s(Str.steered) } else sendMessage(t, emptyList(), c); return }
         // Mid-turn note: appears where it was sent (after what the agent has said so far); later output continues in a new reply below it.
@@ -532,8 +540,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         }
     }
 
-    fun stop() {
-        val c = host.cur
+    fun stop(c: Chat = host.cur) {
         val sid = c.liveId ?: return
         scope.launch {
             var generation by object { operator fun getValue(a: Any?, b: Any?) = c.generation; operator fun setValue(a: Any?, b: Any?, v: Int) { c.generation = v } }

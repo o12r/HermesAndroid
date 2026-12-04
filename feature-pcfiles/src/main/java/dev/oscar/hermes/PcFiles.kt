@@ -88,7 +88,7 @@ fun PcFileBrowser(vm: ChatViewModel, pick: Boolean, start: String?, onPick: (Str
         }
     }
     LaunchedEffect(hid) { load((if (pick) start else vm.c.pc.filesPathOf(hid)).orEmpty(), fallback = true) }
-    BackHandler(asPage && path.isNotEmpty()) { load(parent ?: "") }
+    BackHandler(asPage && path.isNotEmpty() && LocalPaneFocused.current) { load(parent ?: "") }
 
     fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
     fun copyPath(p: String) { clipboard.setText(AnnotatedString(p)); toast(ctx.getString(R.string.pf_path_copied)) }

@@ -77,22 +77,23 @@ import io.noties.markwon.ext.tables.TablePlugin
 import java.util.Date
 
 @Composable
-fun RuntimeChips(vm: ChatViewModel, onOpenContextSettings: () -> Unit, onOpenModelSettings: () -> Unit) {
+fun RuntimeChips(vm: ChatViewModel, chat: Chat, onOpenContextSettings: () -> Unit, onOpenModelSettings: () -> Unit) {
     var effortOpen by remember { mutableStateOf(false) }
     val def = stringResource(R.string.default_)
+    val menuOpen = vm.c.modelMenuOpen && chat === vm.c.cur   // /model opens the menu of the focused chat only
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.weight(1f, fill = false)) {
-            val label = if (vm.c.model.isBlank()) stringResource(R.string.model_default, vm.c.proj.modelOptions?.currentModel?.ifBlank { null } ?: "…")
-                else vm.c.model.substringAfter('|')
-            FilterChip(selected = vm.c.model.isNotBlank(), enabled = !vm.c.proj.switching, onClick = { vm.c.modelMenuOpen = true; if (vm.c.proj.modelOptions == null) vm.c.proj.loadMeta() },
+            val label = if (chat.model.isBlank()) stringResource(R.string.model_default, vm.c.proj.modelOptions?.currentModel?.ifBlank { null } ?: "…")
+                else chat.model.substringAfter('|')
+            FilterChip(selected = chat.model.isNotBlank(), enabled = !vm.c.proj.switching, onClick = { vm.c.modelMenuOpen = true; if (vm.c.proj.modelOptions == null) vm.c.proj.loadMeta() },
                 label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall) },
                 leadingIcon = { Icon(Icons.Default.Memory, null, Modifier.size(16.dp)) }, modifier = Modifier.widthIn(max = 260.dp))
-            DropdownMenu(vm.c.modelMenuOpen, { vm.c.modelMenuOpen = false }, Modifier.heightIn(max = 480.dp)) {
+            DropdownMenu(menuOpen, { vm.c.modelMenuOpen = false }, Modifier.heightIn(max = 480.dp)) {
                 val cur = vm.c.proj.modelOptions?.currentModel.orEmpty()
                 DropdownMenuItem(text = { Text(stringResource(R.string.server_default) + if (cur.isNotBlank()) " ($cur)" else "") },
-                    onClick = { vm.c.proj.chooseModel(""); vm.c.modelMenuOpen = false },
+                    onClick = { vm.c.proj.chooseModel("", chat); vm.c.modelMenuOpen = false },
                     trailingIcon = { Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (vm.c.model.isBlank()) Icon(Icons.Default.Check, null)
+                        if (chat.model.isBlank()) Icon(Icons.Default.Check, null)
                         IconButton(onClick = { vm.c.modelMenuOpen = false; onOpenModelSettings() }, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Default.Settings, stringResource(R.string.model_settings), Modifier.size(18.dp))
                         }
@@ -100,7 +101,7 @@ fun RuntimeChips(vm: ChatViewModel, onOpenContextSettings: () -> Unit, onOpenMod
                 val groups = vm.c.proj.modelOptions?.choices.orEmpty().groupBy { it.providerName }
                 if (vm.c.proj.modelOptions == null) DropdownMenuItem(text = { Text(stringResource(R.string.loading_models)) }, onClick = {}, enabled = false)
                 val expanded = remember(vm.c.modelMenuOpen) { mutableStateMapOf<String, Boolean>() }
-                val activeKey = vm.c.model.ifBlank { null }
+                val activeKey = chat.model.ifBlank { null }
                 groups.forEach { (provider, ms) ->
                     HorizontalDivider()
                     val isCurrent = ms.any { it.key == activeKey || (activeKey == null && it.model == cur) }
@@ -115,22 +116,22 @@ fun RuntimeChips(vm: ChatViewModel, onOpenContextSettings: () -> Unit, onOpenMod
                     if (open) ms.forEach { m ->
                         val sel = m.key == activeKey || (activeKey == null && m.model == cur)
                         DropdownMenuItem(text = { Text(m.model, color = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) },
-                            onClick = { vm.c.proj.chooseModel(m.key); vm.c.modelMenuOpen = false }, contentPadding = PaddingValues(start = 40.dp, end = 12.dp),
+                            onClick = { vm.c.proj.chooseModel(m.key, chat); vm.c.modelMenuOpen = false }, contentPadding = PaddingValues(start = 40.dp, end = 12.dp),
                             trailingIcon = { if (sel) Icon(Icons.Default.Check, null) })
                     }
                 }
             }
         }
         Box {
-            FilterChip(selected = vm.c.effort.isNotBlank(), enabled = !vm.c.proj.switching, onClick = { effortOpen = true },
-                label = { Text(vm.c.effort.ifBlank { def }, style = MaterialTheme.typography.labelSmall) },
+            FilterChip(selected = chat.effort.isNotBlank(), enabled = !vm.c.proj.switching, onClick = { effortOpen = true },
+                label = { Text(chat.effort.ifBlank { def }, style = MaterialTheme.typography.labelSmall) },
                 leadingIcon = { Icon(Icons.Default.Psychology, null, Modifier.size(16.dp)) })
             DropdownMenu(effortOpen, { effortOpen = false }) {
                 SecureStore.EFFORTS.forEach { e -> DropdownMenuItem(text = { Text(e.ifBlank { def }) },
-                    onClick = { vm.c.proj.chooseEffort(e); effortOpen = false }, trailingIcon = { if (vm.c.effort == e) Icon(Icons.Default.Check, null) }) }
+                    onClick = { vm.c.proj.chooseEffort(e, chat); effortOpen = false }, trailingIcon = { if (chat.effort == e) Icon(Icons.Default.Check, null) }) }
             }
         }
-        val c = vm.c.cur
+        val c = chat
         val tasks = c.messages.mapNotNull { it.task }
         if (tasks.isNotEmpty()) {
             var tasksOpen by remember { mutableStateOf(false) }

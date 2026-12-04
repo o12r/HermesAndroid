@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,7 +67,12 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     var status: String? get() = cur.status; set(v) { cur.status = v }
     var approval: Approval? get() = cur.approval; set(v) { cur.approval = v }
     var clarify: Clarify? get() = cur.clarify; set(v) { cur.clarify = v }
-    val attachments = mutableStateListOf<Attachment>()
+    /** Proxy to the shown chat's attachments (each chat keeps its own list). */
+    val attachments get() = cur.attachments
+    /** Chats shown next to [cur] (split view); the UI adds/removes them. */
+    val visible = mutableStateListOf<Chat>()
+    /** True when the user can see [c]: it is [cur] or shown in a split pane. */
+    fun isVisible(c: Chat): Boolean = c === cur || visible.any { it === c }
     var error by mutableStateOf<String?>(null)
     var offline by mutableStateOf(false)
     var loading by mutableStateOf(false)
@@ -174,7 +180,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
 
     /** Keeps the chat list near 30: drops the oldest idle chats. Never [newest], the shown [cur], a streaming chat or one open as a tab. */
     private fun evictChats(newest: Chat) {
-        val victims = chats.filter { c -> c !== newest && c !== cur && !c.streaming && tabs.none { it === c } && chats.indexOf(c) < 10 }
+        val victims = chats.filter { c -> c !== newest && !isVisible(c) && !c.streaming && tabs.none { it === c } && chats.indexOf(c) < 10 }
         if (victims.isEmpty()) return
         chats.removeAll { c -> victims.any { it === c } }
         victims.forEach { engine.forgetChat(it) }
@@ -195,6 +201,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     val engine: ChatEngine by lazy { ChatEngine(object : EngineHost {
         override val chats get() = this@ChatController.chats
         override val cur get() = this@ChatController.cur
+        override fun isVisible(c: Chat) = this@ChatController.isVisible(c)
         override val screen get() = this@ChatController.screen
         override var error: String? get() = this@ChatController.error; set(v) { this@ChatController.error = v }
         override val platform get() = this@ChatController.platform
@@ -349,20 +356,27 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
         tabs.removeAll { it.hostId == hostId && it.page == null }
         hostSessions.keys.toList().filter { it.startsWith("$hostId|") }.forEach { hostSessions.remove(it) }
         hostProjects.keys.toList().filter { it.startsWith("$hostId|") }.forEach { hostProjects.remove(it) }
-        collapsedHosts.remove(hostId)
-        expandedProfiles = expandedProfiles.filterTo(HashSet()) { !it.startsWith("$hostId|") }
+        openOverride.keys.toList().filter { it.substringAfter(':').substringBefore('|') == hostId }.forEach { openOverride.remove(it) }
         if (wasCur) cur = newBlankChat(activeHostId())
     }
-    /** Profile expansion, keyed "hostId|profile". Default: the active profile of the active host is expanded. */
-    var expandedProfiles by mutableStateOf<Set<String>>(emptySet())
-    fun toggleProfile(hostId: String, profile: String) {
-        val k = hostId + "|" + profile
-        expandedProfiles = if (k in expandedProfiles) expandedProfiles - k else expandedProfiles + k
+    /** Sessions page expansion. Default per level from [expandLevel] (0 none, 1 hosts, 2 + profiles, 3 + projects);
+     *  a manual toggle overrides one row until the level changes or the app restarts. Keys: "h:hid", "p:hid|prof", "j:hid|prof:pid". */
+    var expandLevel by mutableStateOf(store.expandLevel().coerceIn(0, 3))
+        private set
+    fun chooseExpandLevel(v: Int) { expandLevel = v.coerceIn(0, 3); store.setExpandLevel(expandLevel); openOverride.clear() }
+    val openOverride = mutableStateMapOf<String, Boolean>()
+    fun hostOpen(hostId: String): Boolean = openOverride["h:" + hostId] ?: (expandLevel >= 1)
+    fun profileOpen(hostId: String, profile: String): Boolean = openOverride["p:" + hostId + "|" + profile] ?: (expandLevel >= 2)
+    fun projectOpen(hostId: String, profile: String, projectId: String): Boolean =
+        openOverride["j:" + hostId + "|" + profile + ":" + projectId] ?: (expandLevel >= 3)
+    fun toggleHost(hostId: String) { openOverride["h:" + hostId] = !hostOpen(hostId) }
+    fun toggleProfile(hostId: String, profile: String) { openOverride["p:" + hostId + "|" + profile] = !profileOpen(hostId, profile) }
+    fun toggleProject(hostId: String, profile: String, projectId: String) {
+        openOverride["j:" + hostId + "|" + profile + ":" + projectId] = !projectOpen(hostId, profile, projectId)
     }
-    /** Hosts shown collapsed. Every other host, including new ones, is expanded (default). Memory only. */
-    val collapsedHosts = mutableStateListOf<String>()
-    val expandedHosts: Set<String> get() = conn.registry.hosts().map { it.id }.filter { it !in collapsedHosts }.toSet()
-    fun toggleHost(hostId: String) { if (hostId in collapsedHosts) collapsedHosts.remove(hostId) else collapsedHosts.add(hostId) }
+    /** Expanded profiles, keyed "hostId|profile" (their lists are loaded with the session refresh). */
+    val expandedProfiles: Set<String> get() = conn.registry.hosts().flatMap { h -> profilesOf(h.id).filter { profileOpen(h.id, it) }.map { h.id + "|" + it } }.toSet()
+    val expandedHosts: Set<String> get() = conn.registry.hosts().map { it.id }.filter { hostOpen(it) }.toSet()
 
     /** Sessions last loaded per "hostId|profile", for every host. */
     val hostSessions = mutableStateMapOf<String, List<Session>>()
@@ -532,7 +546,17 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
         conn.registry.hosts().forEach { seedFromSnap(it.id) }
         platform.log("perf", "seedAllFromSnaps ${(System.nanoTime() - t0) / 1_000_000.0} ms")
     }
-    init { openPage(if (store.paired) "sessions" else "settings", refresh = false) }
+    init { openPage(if (store.paired) "sessions" else "settings", refresh = false); restoreTabs() }
+    /** Chat tabs of the last run come back (not opened: the start page stays on screen); every change is saved. */
+    private fun restoreTabs() {
+        store.openTabsRaw().orEmpty().lineSequence().map { it.split('\t') }.filter { it.size >= 3 && it[2].isNotEmpty() }
+            .filter { conn.registry.host(it[0]) != null }
+            .forEach { addTab(chatFor(it[0], it[1], it[2], it.getOrNull(3)?.ifEmpty { null })) }
+        scope.launch {
+            snapshotFlow { tabs.filter { it.page == null && it.id != null }.joinToString("\n") { listOf(it.hostId, it.profile, it.id, it.title.orEmpty().replace('\t', ' ').replace('\n', ' ')).joinToString("\t") } }
+                .collect { store.setOpenTabsRaw(it) }
+        }
+    }
     init {
         platform.watchNetwork({ scope.launch { if (store.paired) { delay(800); conn.syncHosts(); conn.startAll(); conn.pickRelay(); refreshAll() }; if (offline) conn.reconnect() } }, { scope.launch { status = s(Str.network_changed) } })
         scope.launch { pc.inboxWatch() }

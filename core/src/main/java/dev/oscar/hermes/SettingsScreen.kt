@@ -89,7 +89,7 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
     // Grouped cards; each opens its own page. Until a device is paired, go straight to Connection.
     var sub by remember { mutableStateOf(if (vm.c.store.paired) "" else "conn") }
     LaunchedEffect(vm.c.settingsTarget) { vm.c.settingsTarget?.let { sub = it; vm.c.settingsTarget = null } }
-    BackHandler(sub != "" && vm.c.store.paired) { sub = "" }
+    BackHandler(sub != "" && vm.c.store.paired && LocalPaneFocused.current) { sub = "" }
     val titles = settingsGroupTitles
     Column(Modifier.fillMaxSize()) {
         HermesTopBar(vm, title = { Text(stringResource(titles[sub] ?: R.string.settings), maxLines = 1, style = MaterialTheme.typography.titleMedium) },
@@ -146,6 +146,22 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
             Text(stringResource(R.string.power_mode))
             ChoiceRow(listOf("system" to stringResource(R.string.power_system), "balanced" to stringResource(R.string.power_balanced), "saver" to stringResource(R.string.power_saver)), vm.c.powerMode) { vm.c.choosePower(it) }
             Text(stringResource(when (vm.c.powerMode) { "saver" -> R.string.power_saver_hint; "system" -> R.string.power_system_hint; else -> R.string.power_balanced_hint }), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.split_panes))
+            ChoiceRow(listOf("1" to "1", "2" to "2", "3" to "3"), vm.panes.setting.toString()) { vm.panes.applySetting(it.toInt()) }
+            Text(stringResource(R.string.tab_bar))
+            ChoiceRow(listOf("pane" to stringResource(R.string.tab_bar_pane), "global" to stringResource(R.string.tab_bar_global)), if (vm.panes.globalTabs) "global" else "pane") { vm.panes.applyGlobalTabs(it == "global") }
+            Text(stringResource(R.string.expand_level))
+            ChoiceRow(listOf(0 to stringResource(R.string.expand_none), 1 to stringResource(R.string.expand_hosts),
+                2 to stringResource(R.string.expand_profiles), 3 to stringResource(R.string.expand_all)), vm.c.expandLevel) { vm.c.chooseExpandLevel(it) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.show_recent), Modifier.weight(1f))
+                Switch(vm.panes.showRecent, { vm.panes.applyShowRecent(it) })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.force_landscape_images), Modifier.weight(1f))
+                Switch(vm.panes.forceLandscapeImages, { vm.panes.applyForceLandscapeImages(it) })
+            }
+            if (vm.panes.showRecent) ChoiceRow(listOf(5 to "5", 10 to "10", 20 to "20"), vm.panes.recentCount) { vm.panes.applyRecentCount(it) }
             var histTurns by remember { mutableStateOf(vm.c.store.historyTurns()) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.hist_turns_title), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))

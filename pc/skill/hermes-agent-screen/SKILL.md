@@ -22,6 +22,8 @@ thin client over a localhost socket. It writes `%LOCALAPPDATA%\hermes\vdisplay\s
 | Command | Effect |
 |---|---|
 | `status` | installed / `agent` / `screen_off` / `agents` / geometry / daemon (`elevated`) |
+| `mode <W>x<H>@<Hz>` | change this session's agent screen resolution + refresh rate (e.g. `mode 1920x1080@60`; 320..7680 x 240..4320, 1..500 Hz). JSON has `agent_mode` + `geometry`; `{ok:false,error}` if the driver refuses. Windows on the screen are moved back; remembered per session. `status` shows `agent_mode` |
+| `on --mode <W>x<H>@<Hz>` | agent screen on with that mode |
 | `on` / `off` | this session's agent screen on (right of the other screens) / off. Screen-off state is not touched |
 | `screen off` / `screen on` | physical screens dark + user windows moved to stand-in user screens / restored. Works with the agent screen on or off; real input also turns it back on |
 | `screen dim` / `screen undim` | **UNSTABLE (experimental)**, prefer `screen off`. Light alternative: only cuts the monitors' power (nothing detached, no window moves, no daemon). **Any** input wakes it, including `click`/`type`; use `bg-*` while dim. Needs Modern Standby off (`powercfg /a` must not list "S0 Low Power Idle"), else the network can drop. Not sleep. |
@@ -43,11 +45,11 @@ Rules for the agent:
 - Turn it `off` when the task is done, unless the user asked to keep it.
 - `screen off` blanks the user's screens: only use it when the user asked for it. Their windows go to the user screen
   (never the agent screen); `screen on` or any real input puts them back.
-- Screens of sessions missing from the gateway's live list are reclaimed after ~10 minutes; a made-up session id is
+- Screens of sessions missing from the gateway's live list are reclaimed after 60 minutes; a made-up session id is
   never live. Details: `launchers\hermes-vdisplay.py` docstring, repo `pc/vdisplay/README.md`.
 
 Pitfalls (seen when a sub-agent drove the screen):
-- **Sub-agents are not in the live list**, so their agent screen is reclaimed after ~10 minutes (`status` then shows
+- **Sub-agents are not in the live list**, so their agent screen is reclaimed after 60 minutes (`status` then shows
   `agent:false`, `shot` fails with "agent screen is off"). Run a whole GUI step in ONE shell call (`on` -> `move` ->
   `shot`/click), and re-run `on` at the start of every call; never assume it is still on from a previous call.
 - Use one stable id for all calls of a task: `HERMES_VDISPLAY_SESSION=<name>` (the same value every call); without it the

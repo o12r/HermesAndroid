@@ -103,6 +103,39 @@ private fun PcCard(title: String, info: String, actions: @Composable RowScope.()
         confirmButton = { TextButton(onClick = { show = false }) { Text(stringResource(R.string.admin_close)) } })
 }
 
+/** Resolution + refresh rate of this chat's agent screen: presets plus a custom W x H @ Hz entry (relay POST /vdisplay/mode). */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AgentModeCard(vm: ChatViewModel) {
+    val scr = vm.c.scr
+    var w by remember { mutableStateOf("") }
+    var h by remember { mutableStateOf("") }
+    var hz by remember { mutableStateOf("") }
+    val cur = scr.vdAgentMode
+    val custom = AgentScreenMode.of(w.toIntOrNull(), h.toIntOrNull(), hz.toIntOrNull())
+    val canApply = scr.vdAgent && !scr.vdBusy
+    PcCard(stringResource(R.string.vd_mode_title), stringResource(R.string.vd_mode_hint)) {
+        Text(cur?.toString() ?: "—", style = MaterialTheme.typography.labelLarge)
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        AgentScreenMode.PRESETS.forEach { p ->
+            FilterChip(selected = cur == p, onClick = { scr.setAgentMode(p) }, enabled = canApply, label = { Text(p.toString()) })
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        val kb = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)
+        OutlinedTextField(w, { w = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f), label = { Text(stringResource(R.string.vd_mode_w)) }, singleLine = true, keyboardOptions = kb)
+        Text("×")
+        OutlinedTextField(h, { h = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f), label = { Text(stringResource(R.string.vd_mode_h)) }, singleLine = true, keyboardOptions = kb)
+        Text("@")
+        OutlinedTextField(hz, { hz = it.filter(Char::isDigit).take(3) }, Modifier.weight(0.8f), label = { Text(stringResource(R.string.vd_mode_hz)) }, singleLine = true, keyboardOptions = kb)
+        Button(onClick = { custom?.let { scr.setAgentMode(it) } }, enabled = canApply && custom != null) { Text(stringResource(R.string.vd_mode_apply)) }
+    }
+    if (!scr.vdAgent) Text(stringResource(R.string.vd_mode_need_agent), style = MaterialTheme.typography.bodySmall)
+    else if ((w.isNotEmpty() || h.isNotEmpty() || hz.isNotEmpty()) && custom == null) Text(stringResource(R.string.vd_mode_range), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    scr.vdModeError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+}
+
 /** PC screens: physical ones as main / secondary 1, 2...; agent screens by profile -> project, named after their session. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -153,6 +186,7 @@ fun ScreensScreen(vm: ChatViewModel) {
                             enabled = !vm.c.scr.vdBusy && !vm.c.scr.vdScreenOff)
                     }
                     if (!vm.c.scr.vdScreenOffAvailable) Text(stringResource(R.string.vd_screen_off_need_driver), style = MaterialTheme.typography.bodySmall)
+                    AgentModeCard(vm)
                 }
             }
             items(pc, key = { "pc:" + it.name }) { sc -> Column { ScreenRow(screenLabel(sc), sc, sc.on, screenActions(vm, sc)) { toggle(sc) }

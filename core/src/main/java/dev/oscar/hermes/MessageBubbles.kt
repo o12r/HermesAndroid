@@ -2,6 +2,8 @@ package dev.oscar.hermes
 
 import org.json.JSONObject
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -62,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -135,15 +138,32 @@ fun TaskCard(t: TaskInfo, onOpen: () -> Unit, onStop: (() -> Unit)? = null) {
     }
 }
 
+/** A clarify request that was answered or skipped: compact, not interactive; the answer is emphasised. */
+@Composable
+fun AnsweredClarifyCard(items: List<ClarifyAns>, vm: ChatViewModel) {
+    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.hermes_asks), style = MaterialTheme.typography.labelMedium)
+            items.forEach { x ->
+                Text(x.question, style = MaterialTheme.typography.bodySmall)
+                Text(x.answer ?: stringResource(R.string.clarify_skipped), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold,
+                    fontStyle = if (x.answer == null) FontStyle.Italic else FontStyle.Normal)
+            }
+        }
+    }
+}
+
 /** An assistant reply: every text segment in the order it happened, then the collapsible thinking/tool details at the bottom. */
 @Composable
 fun AssistantBody(m: UiMsg, live: Boolean, vm: ChatViewModel) {
-    val textSteps = m.steps.filter { it.kind == "text" }
-    val details = m.steps.filter { it.kind != "text" }
-    if (textSteps.isNotEmpty()) textSteps.forEach { st -> ReplyText(st.detail, live, vm) }
-    else ReplyText(m.raw ?: m.text, live, vm, placeholder = true)
-    if (details.isNotEmpty()) StepsView(details, live = live)
-    else if (m.tools.isNotEmpty()) Text("🔧 " + m.tools.joinToString(", "), style = MaterialTheme.typography.labelSmall)
+    if (m.steps.none { it.kind == "text" }) ReplyText(m.raw ?: m.text, live, vm, placeholder = true)
+    splitAtClarify(m.steps).forEach { ch ->
+        ch.steps.filter { it.kind == "text" }.forEach { st -> ReplyText(st.detail, live, vm) }
+        val details = ch.steps.filter { it.kind != "text" }
+        if (details.isNotEmpty()) StepsView(details, live = live, vm = vm)
+        ch.clarify?.let { AnsweredClarifyCard(it, vm) }
+    }
+    if (m.steps.none { it.kind != "text" && it.kind != "clarify" } && m.tools.isNotEmpty()) Text("🔧 " + m.tools.joinToString(", "), style = MaterialTheme.typography.labelSmall)
 }
 
 /** A user message: its text, with each FILE: line shown as a compact file chip (copy still uses the raw text). */
@@ -177,21 +197,22 @@ fun ReplyText(raw: String, live: Boolean, vm: ChatViewModel, placeholder: Boolea
 @Composable
 fun InlineFile(name: String, vm: ChatViewModel) {
     val pc = vm.c.pc
-    val sid = vm.c.cur.id.orEmpty()
-    val hid = vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }
+    val chat = LocalChat.current ?: vm.c.cur
+    val sid = chat.id.orEmpty()
+    val hid = chat.hostId.ifEmpty { vm.c.activeHostId() }
     // Same key PcController writes: fileKey(hostId, profileOf(hostId, sid), sid, name). The open chat is cur, so its profile matches; the profile-less key covers a file saved while the chat was closed.
-    val key = pc.fileKey(hid, vm.c.cur.profile, sid, name)
+    val key = pc.fileKey(hid, chat.profile, sid, name)
     val known = pc.fileUris[key] ?: pc.fileUris[pc.fileKey(hid, null, sid, name)]
     val stored = remember(key) { pc.store.sessionFiles(sid).lastOrNull { it.first == name }?.second }
     val uri = (known ?: stored)?.takeIf { it.isNotBlank() }
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-        FileBubble(name, uri, pc.fileProgress[name], onCancel = { pc.cancelDownload(name) }, onDownload = { u -> pc.exportInbox(name, u, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) }) { pc.saveInbox(name, vm.c.cur.id, vm.c.cur.hostId.ifEmpty { vm.c.activeHostId() }) }
+        FileBubble(name, uri, pc.fileProgress[name], onCancel = { pc.cancelDownload(name) }, onDownload = { u -> pc.exportInbox(name, u, chat.hostId.ifEmpty { vm.c.activeHostId() }) }) { pc.saveInbox(name, chat.id, chat.hostId.ifEmpty { vm.c.activeHostId() }) }
     }
 }
 
 /** Hermes's thinking and tool calls behind a reply: collapsed by default, each tool's output collapsible too. */
 @Composable
-fun StepsView(steps: List<Step>, live: Boolean = false) {
+fun StepsView(steps: List<Step>, live: Boolean = false, vm: ChatViewModel) {
     var userOpen by remember { mutableStateOf<Boolean?>(null) }
     // Collapse once the reply completes; while streaming, leave the user's explicit choice alone.
     LaunchedEffect(live) { if (!live) userOpen = false }
@@ -214,6 +235,7 @@ fun StepsView(steps: List<Step>, live: Boolean = false) {
                     Column(Modifier.fillMaxWidth().padding(8.dp)) {
                         Text("🔧 " + st.name, style = MaterialTheme.typography.labelMedium)
                         if (st.detail.isNotBlank()) Text(st.detail, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, maxLines = 12, overflow = TextOverflow.Ellipsis)
+                        Steps.visionImage(st.name, st.detail)?.let { VisionThumb(it, vm) }
                         val stOut = st.output
                         when {
                             stOut == null -> Text(stringResource(R.string.steps_running), style = MaterialTheme.typography.labelSmall)
@@ -237,9 +259,29 @@ fun StepsView(steps: List<Step>, live: Boolean = false) {
     } }
 }
 
+/** The image a vision_analyze call looked at: thumbnail (bytes cached in PcController), tap opens [ZoomImage]. */
+@Composable
+private fun VisionThumb(ref: String, vm: ChatViewModel) {
+    val chat = LocalChat.current ?: vm.c.cur
+    val hid = chat.hostId.ifEmpty { vm.c.activeHostId() }
+    var zoom by remember { mutableStateOf(false) }
+    val res by produceState<Result<ImageBitmap>?>(null, ref, hid) {
+        value = runCatching {
+            val b = vm.c.pc.readImage(ref, hid)
+            withContext(kotlinx.coroutines.Dispatchers.IO) { android.graphics.BitmapFactory.decodeByteArray(b, 0, b.size)!!.asImageBitmap() }
+        }
+    }
+    val img = res?.getOrNull()
+    if (img != null) {
+        Image(img, null, Modifier.padding(top = 4.dp).widthIn(max = 240.dp).heightIn(max = 180.dp).clip(RoundedCornerShape(6.dp)).clickable { zoom = true }, contentScale = ContentScale.Fit)
+        if (zoom) ZoomImage(img, ref.substringAfterLast('/').substringAfterLast('\\'), false, {}) { zoom = false }
+    } else if (res != null) Text(stringResource(R.string.steps_image_failed), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+}
+
 /** Unsent message: red ! with resend / edit / delete. */
 @Composable
 fun ColumnScope.FailedActions(m: UiMsg, vm: ChatViewModel) {
+    val chat = LocalChat.current ?: vm.c.cur
     var menu by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     Box(Modifier.align(Alignment.End)) {
@@ -249,18 +291,18 @@ fun ColumnScope.FailedActions(m: UiMsg, vm: ChatViewModel) {
         }
         DropdownMenu(menu, { menu = false }) {
             DropdownMenuItem(text = { Text(stringResource(R.string.resend)) }, leadingIcon = { Icon(Icons.Default.Refresh, null) },
-                onClick = { menu = false; vm.c.msg.resendFailed(m) }, enabled = !vm.c.streaming)
+                onClick = { menu = false; vm.c.msg.resendFailed(m, chat) }, enabled = !chat.streaming)
             DropdownMenuItem(text = { Text(stringResource(R.string.edit)) }, leadingIcon = { Icon(Icons.Default.Edit, null) },
-                onClick = { menu = false; editing = true }, enabled = !vm.c.streaming)
+                onClick = { menu = false; editing = true }, enabled = !chat.streaming)
             DropdownMenuItem(text = { Text(stringResource(R.string.delete)) }, leadingIcon = { Icon(Icons.Default.Delete, null) },
-                onClick = { menu = false; vm.c.msg.deleteFailed(m) })
+                onClick = { menu = false; vm.c.msg.deleteFailed(m, chat) })
         }
     }
     if (editing) {
         var t by remember { mutableStateOf(m.resend ?: m.text) }
         AlertDialog(onDismissRequest = { editing = false }, title = { Text(stringResource(R.string.edit_message)) },
             text = { OutlinedTextField(t, { t = it }, Modifier.fillMaxWidth(), maxLines = 10) },
-            confirmButton = { Button(onClick = { editing = false; vm.c.msg.editFailed(m, t) }, enabled = t.isNotBlank()) { Text(stringResource(R.string.send)) } },
+            confirmButton = { Button(onClick = { editing = false; vm.c.msg.editFailed(m, t, chat) }, enabled = t.isNotBlank()) { Text(stringResource(R.string.send)) } },
             dismissButton = { TextButton(onClick = { editing = false }) { Text(stringResource(R.string.cancel)) } })
     }
 }
@@ -270,6 +312,7 @@ fun ColumnScope.FailedActions(m: UiMsg, vm: ChatViewModel) {
 /** Copy / edit (own messages) / branch from here. Edit and branch need the stored row id. */
 @Composable
 fun ColumnScope.MessageActions(m: UiMsg, vm: ChatViewModel) {
+    val chat = LocalChat.current ?: vm.c.cur
     val clip = androidx.compose.ui.platform.LocalClipboardManager.current
     val ctx = LocalContext.current
     var editing by remember { mutableStateOf(false) }
@@ -286,9 +329,9 @@ fun ColumnScope.MessageActions(m: UiMsg, vm: ChatViewModel) {
         IconButton(onClick = { clip.setText(androidx.compose.ui.text.AnnotatedString(Internal.stripMedia(m.text)))
             android.widget.Toast.makeText(ctx, copied, android.widget.Toast.LENGTH_SHORT).show() }, mod) {
             Icon(Icons.Default.ContentCopy, stringResource(R.string.copy), Modifier.size(16.dp)) }
-        if (m.id != null && !vm.c.streaming) {
+        if (m.id != null && !chat.streaming) {
             if (m.role == "user") IconButton(onClick = { editing = true }, mod) { Icon(Icons.Default.Edit, stringResource(R.string.edit), Modifier.size(16.dp)) }
-            IconButton(onClick = { vm.c.msg.branchFrom(m) }, mod) { Icon(Icons.Default.CallSplit, stringResource(R.string.branch), Modifier.size(16.dp)) }
+            IconButton(onClick = { vm.c.msg.branchFrom(m, chat) }, mod) { Icon(Icons.Default.CallSplit, stringResource(R.string.branch), Modifier.size(16.dp)) }
         }
     }
     if (editing) {
@@ -296,7 +339,7 @@ fun ColumnScope.MessageActions(m: UiMsg, vm: ChatViewModel) {
         AlertDialog(onDismissRequest = { editing = false }, title = { Text(stringResource(R.string.edit_message)) },
             text = { Column { Text(stringResource(R.string.edit_warning), style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp)); OutlinedTextField(t, { t = it }, Modifier.fillMaxWidth(), maxLines = 10) } },
-            confirmButton = { Button(onClick = { editing = false; vm.c.msg.editMessage(m, t) }, enabled = t.isNotBlank()) { Text(stringResource(R.string.send)) } },
+            confirmButton = { Button(onClick = { editing = false; vm.c.msg.editMessage(m, t, chat) }, enabled = t.isNotBlank()) { Text(stringResource(R.string.send)) } },
             dismissButton = { TextButton(onClick = { editing = false }) { Text(stringResource(R.string.cancel)) } })
     }
 }
