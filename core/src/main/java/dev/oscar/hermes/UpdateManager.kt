@@ -27,9 +27,11 @@ class UpdateManager(private val ctx: Context) : Updater {
         if (Build.VERSION.SDK_INT >= 28) it.longVersionCode.toInt() else @Suppress("DEPRECATION") it.versionCode }
     override val currentName: String = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
 
-    private fun getJson(r: Request): JSONObject? = runCatching {
-        http.newCall(r).execute().use { if (it.isSuccessful) JSONObject(it.body!!.string()) else null }
-    }.getOrNull()
+    /** JSON of a 2xx response; throws (network error or "HTTP <code>") so a failed check is never shown as up to date. */
+    private fun fetchJson(r: Request): JSONObject =
+        http.newCall(r).execute().use { if (it.isSuccessful) JSONObject(it.body!!.string()) else throw java.io.IOException("HTTP ${it.code}") }
+
+    private fun getJson(r: Request): JSONObject? = runCatching { fetchJson(r) }.getOrNull()
 
     /** Newest GitHub release build if it is newer than this one, or null. */
     override suspend fun check(): UpdateInfo? = withContext(Dispatchers.IO) {
@@ -38,9 +40,9 @@ class UpdateManager(private val ctx: Context) : Updater {
 
     private fun github(): UpdateInfo? {
         // GitHub's API rejects requests without a User-Agent (403), so the check silently found nothing before.
-        val o = getJson(Request.Builder().url("https://api.github.com/repos/$GITHUB_REPO/releases/latest")
-            .header("Accept", "application/vnd.github+json").header("User-Agent", "HermesAndroid").build()) ?: return null
-        val assets = o.optJSONArray("assets") ?: return null
+        val o = fetchJson(Request.Builder().url("https://api.github.com/repos/$GITHUB_REPO/releases/latest")
+            .header("Accept", "application/vnd.github+json").header("User-Agent", "HermesAndroid").build())
+        val assets = o.optJSONArray("assets") ?: throw java.io.IOException("release has no assets")
         for (i in 0 until assets.length()) {
             val a = assets.getJSONObject(i); val name = a.optString("name")
             val code = Regex("""-(\d+)\.apk$""").find(name)?.groupValues?.get(1)?.toIntOrNull() ?: continue

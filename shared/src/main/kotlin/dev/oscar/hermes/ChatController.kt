@@ -318,6 +318,7 @@ class ChatController(val store: Store, val platform: Platform, val scope: Corout
     val conn = ConnectionController(this)
     val proj = ProjectController(this)
     val skp = SkillPluginController(this)
+    val clone = CloneController(this)
     val pc = PcController(this)
     val msg = MessageController(this)
 
@@ -576,5 +577,5 @@ data class HostGroup(val host: Host, val status: HostStatus, val profiles: List<
 val SLASH_COMMANDS = listOf(
     "/new" to "cmd_new", "/model" to "cmd_model", "/think" to "cmd_think",
     "/retry" to "cmd_retry", "/stop" to "cmd_stop", "/profile" to "cmd_profile",
-    "/sessions" to "cmd_sessions", "/delete" to "cmd_delete", "/help" to "cmd_help",
+    "/sessions" to "cmd_sessions", "/delete" to "cmd_delete", "/help" to "cmd_help", "/reload-mcp" to "cmd_reload_mcp",
 )

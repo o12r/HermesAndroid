@@ -12,7 +12,7 @@ import asyncio, base64, ctypes, hashlib, hmac, io, json, logging, os, re, secret
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import quote, urlencode
-from aiohttp import web, ClientSession, WSMsgType
+from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
 
 HERMES_HOME = Path(os.environ.get("LOCALAPPDATA", "")) / "hermes"
 HOST = os.environ.get("RELAY_HOST", "0.0.0.0")  # all addresses: Tailscale + LAN (device token required)
@@ -2917,6 +2917,29 @@ async def adm_skills_file(req):
     return web.json_response({"path": rel, "content": _adm_read_text(f, 256 * 1024)})
 
 
+async def _adm_add_installs(rows, q, lim):
+    """`hermes skills search --json` drops the install count the skills.sh index returns, so add it (best effort)
+    as `installs` to rows whose identifier is a skills.sh id. Rows without a known count get no field."""
+    try:
+        async with _http().get("https://skills.sh/api/search", params={"q": q, "limit": str(max(lim, 50))},
+                               timeout=ClientTimeout(total=8)) as r:
+            if r.status != 200:
+                return
+            js = await r.json(content_type=None)
+        counts = {x["id"]: x["installs"] for x in js.get("skills", [])
+                  if isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("installs"), int)}
+    except Exception:
+        return
+    for row in rows:
+        ident = row.get("identifier") if isinstance(row, dict) else None
+        if not isinstance(ident, str):
+            continue
+        for sid, n in counts.items():
+            if ident == sid or ident.endswith("/" + sid):
+                row["installs"] = n
+                break
+
+
 async def adm_skills_search(req):
     if (d := _adm_deny(req)) is not None:
         return d
@@ -2932,6 +2955,8 @@ async def adm_skills_search(req):
     data, err = _adm_parse_json(res)
     if err:
         return web.json_response({"error": err}, status=502)
+    if isinstance(data, list):
+        await _adm_add_installs(data, q, lim)
     return web.json_response({"results": data})
 
 
@@ -3076,7 +3101,235 @@ async def adm_plugins_remove(req):
     return await _adm_write_each(profs, ["plugins", "remove", name])
 
 
+_PROF_JOBS = {}
+
+
+async def _prof_create_job(jid, name, src, sessions, memory):
+    job = _PROF_JOBS[jid]
+    home = HERMES_HOME / "profiles" / name
+    try:
+        args = ["profile", "create", name, "--no-alias"]
+        if src is not None:
+            args += (["--clone-all"] if sessions else ["--clone"]) + ["--clone-from", src]
+        res = await _adm_cli("default", args, 900)
+        if not res.get("ok") and not (home / "config.yaml").exists():
+            res = await _adm_cli("default", args, 900)          # the CLI hands the create to the running gateway; one retry if that dropped
+        if not res.get("ok") and not (home / "config.yaml").exists():
+            raise RuntimeError(res.get("error") or (res.get("stderr") or res.get("output") or "")[-500:] or "profile create failed")
+        if src is not None:
+            src_mem, dst_mem = _adm_profile_home(src) / "memories", home / "memories"
+            def fix_memory():
+                if sessions and not memory and dst_mem.is_dir():
+                    for f in dst_mem.iterdir():
+                        if f.is_file():
+                            f.unlink()
+                elif memory and not sessions and src_mem.is_dir():
+                    dst_mem.mkdir(exist_ok=True)
+                    for f in src_mem.iterdir():
+                        if f.is_file():
+                            shutil.copy2(f, dst_mem / f.name)
+            await asyncio.get_running_loop().run_in_executor(None, fix_memory)
+        job["state"] = "done"
+    except Exception as e:
+        job["state"] = "error"
+        job["error"] = str(e)[:600]
+
+
+async def adm_profile_create(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _adm_body(req)
+    name = body.get("name") if body else None
+    src = body.get("clone_from") if body else None
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name) or name == "default":
+        return web.json_response({"error": "bad profile name (lowercase letters, digits, - and _)"}, status=400)
+    if (HERMES_HOME / "profiles" / name).exists():
+        return web.json_response({"error": "profile already exists"}, status=409)
+    if src is not None and (not isinstance(src, str) or not profile_ok(src)):
+        return web.json_response({"error": "unknown source profile"}, status=400)
+    jid = secrets.token_hex(8)
+    _PROF_JOBS[jid] = {"state": "running"}
+    for k in list(_PROF_JOBS)[:-20]:
+        _PROF_JOBS.pop(k, None)
+    asyncio.get_running_loop().create_task(_prof_create_job(jid, name, src, bool(body.get("sessions")), bool(body.get("memory"))))
+    return web.json_response({"job": jid, "name": name}, status=202)
+
+
+async def adm_profile_job(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    job = _PROF_JOBS.get(req.query.get("id", ""))
+    if job is None:
+        return web.json_response({"error": "unknown job"}, status=404)
+    return web.json_response(job)
+
+
+# ---- Clone items between profiles / hosts: sessions (+ config) are exported as JSON and imported by the client.
+_CLONE_MAX = 256 * 1024 * 1024
+_CLONE_SKIP = {"runtime_revision", "runtime_generation", "handoff_state", "handoff_platform", "handoff_error",
+               "session_key", "chat_id", "chat_type", "thread_id", "user_id", "parent_session_id"}
+
+
+async def _clone_body(req):
+    buf = bytearray()
+    async for chunk in req.content.iter_chunked(1 << 20):
+        buf += chunk
+        if len(buf) > _CLONE_MAX:
+            return None
+    try:
+        body = json.loads(buf.decode("utf-8") or "null")
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _clone_enc(v):
+    return {"$b64": base64.b64encode(v).decode("ascii")} if isinstance(v, (bytes, bytearray)) else v
+
+
+def _clone_dec(v):
+    return base64.b64decode(v["$b64"]) if isinstance(v, dict) and "$b64" in v else v
+
+
+def _clone_export_sync(profile, ids, want_config):
+    import sqlite3
+    home = _adm_profile_home(profile)
+    out = {"sessions": [], "prompts": {}, "config": None}
+    if want_config and (home / "config.yaml").is_file():
+        out["config"] = (home / "config.yaml").read_text(encoding="utf-8")
+    if ids:
+        db = sqlite3.connect(f"file:{(home / 'state.db').as_posix()}?mode=ro", uri=True, timeout=30)
+        db.row_factory = sqlite3.Row
+        try:
+            for sid in ids:
+                r = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                if r is None:
+                    continue
+                row = {k: _clone_enc(r[k]) for k in r.keys()}
+                msgs = [{k: _clone_enc(m[k]) for k in m.keys() if k not in ("id", "session_id")}
+                        for m in db.execute("SELECT * FROM messages WHERE session_id=? ORDER BY id", (sid,))]
+                h = row.get("system_prompt_hash")
+                if h and h not in out["prompts"]:
+                    pr = db.execute("SELECT prompt FROM system_prompts WHERE hash=?", (h,)).fetchone()
+                    if pr:
+                        out["prompts"][h] = pr[0]
+                out["sessions"].append({"row": row, "messages": msgs})
+        finally:
+            db.close()
+    return out
+
+
+def _clone_import_sync(profile, bundle, cwd):
+    import sqlite3, uuid
+    home = _adm_profile_home(profile)
+    done = {"sessions": 0, "messages": 0, "config": False, "ids": []}
+    if bundle.get("config") is not None:
+        cfg = home / "config.yaml"
+        if cfg.is_file():
+            shutil.copy2(cfg, home / "config.yaml.bak-clone")
+        cfg.write_text(bundle["config"], encoding="utf-8")
+        done["config"] = True
+    sess = bundle.get("sessions") or []
+    if not sess:
+        return done
+    db = sqlite3.connect((home / "state.db").as_posix(), timeout=60)
+    try:
+        db.execute("PRAGMA busy_timeout=60000")
+        scols = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+        mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+        db.execute("BEGIN IMMEDIATE")
+        for h, pr in (bundle.get("prompts") or {}).items():
+            db.execute("INSERT OR IGNORE INTO system_prompts(hash, prompt) VALUES(?,?)", (h, pr))
+        for item in sess:
+            row = {k: _clone_dec(v) for k, v in item["row"].items()}
+            nid = f"{row['id']}_c{secrets.token_hex(2)}"
+            row["id"] = nid
+            for k in _CLONE_SKIP:
+                row.pop(k, None)
+            if cwd is not None:
+                row["cwd"] = cwd
+            row["profile_name"] = None if profile == "default" else profile
+            row["pinned"] = 0
+            row["archived"] = 0
+            t = row.get("title")
+            if t:
+                base, n = f"{t} (copy)", 1
+                cand = base
+                while db.execute("SELECT 1 FROM sessions WHERE title=?", (cand,)).fetchone():
+                    n += 1
+                    cand = f"{base} {n}"
+                row["title"] = cand
+            cols = [k for k in row if k in scols]
+            db.execute(f"INSERT INTO sessions({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [row[k] for k in cols])
+            uidmap = {}
+            for m in item["messages"]:
+                if m.get("message_uid"):
+                    uidmap[m["message_uid"]] = uuid.uuid4().hex
+            for m in item["messages"]:
+                m = {k: _clone_dec(v) for k, v in m.items()}
+                m["session_id"] = nid
+                m["display_order"] = None
+                m["display_identity"] = None
+                for k in ("message_uid", "tool_call_uids", "tool_call_uid", "absorbed_message_uids"):
+                    v = m.get(k)
+                    if isinstance(v, str):
+                        for old, new in uidmap.items():
+                            v = v.replace(old, new)
+                        m[k] = v
+                cols = [k for k in m if k in mcols]
+                db.execute(f"INSERT INTO messages({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [m[k] for k in cols])
+                done["messages"] += 1
+            done["sessions"] += 1
+            done["ids"].append(nid)
+        db.execute("COMMIT")
+    except Exception:
+        try:
+            db.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        db.close()
+    return done
+
+
+async def adm_clone_export(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _clone_body(req)
+    prof = body.get("profile") if body else None
+    ids = body.get("sessions") or [] if body else []
+    if not isinstance(prof, str) or not profile_ok(prof) or not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return web.json_response({"error": "bad request"}, status=400)
+    try:
+        out = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, _clone_export_sync, prof, ids, bool(body.get("config"))), 120)
+    except Exception as e:
+        return web.json_response({"error": f"export failed: {type(e).__name__}"}, status=500)
+    return web.json_response(out)
+
+
+async def adm_clone_import(req):
+    if (d := _adm_deny(req)) is not None:
+        return d
+    body = await _clone_body(req)
+    prof = body.get("profile") if body else None
+    bundle = body.get("bundle") if body else None
+    cwd = body.get("cwd") if body else None
+    if not isinstance(prof, str) or not profile_ok(prof) or not isinstance(bundle, dict) or not (cwd is None or isinstance(cwd, str)):
+        return web.json_response({"error": "bad request"}, status=400)
+    try:
+        out = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, _clone_import_sync, prof, bundle, cwd), 180)
+    except Exception as e:
+        return web.json_response({"error": f"import failed: {type(e).__name__}: {e}"[:300]}, status=500)
+    return web.json_response(out)
+
+
+
 def _admin_routes(app):
+    app.router.add_post("/admin/clone/export", adm_clone_export)
+    app.router.add_post("/admin/clone/import", adm_clone_import)
+    app.router.add_post("/admin/profiles/create", adm_profile_create)
+    app.router.add_get("/admin/profiles/job", adm_profile_job)
     app.router.add_get("/admin/skills/list", adm_skills_list)
     app.router.add_get("/admin/skills/detail", adm_skills_detail)
     app.router.add_get("/admin/skills/file", adm_skills_file)

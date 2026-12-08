@@ -120,6 +120,10 @@ fun RuntimeChips(vm: ChatViewModel, chat: Chat, onOpenContextSettings: () -> Uni
                             trailingIcon = { if (sel) Icon(Icons.Default.Check, null) })
                     }
                 }
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text(stringResource(R.string.model_settings) + "…") },
+                    leadingIcon = { Icon(Icons.Default.Settings, null, Modifier.size(18.dp)) },
+                    onClick = { vm.c.modelMenuOpen = false; onOpenModelSettings() })
             }
         }
         Box {

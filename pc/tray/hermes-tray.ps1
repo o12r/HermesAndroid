@@ -11,17 +11,28 @@
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $ErrorActionPreference = "Continue"
 
+# ---- single instance: global named mutex, checked BEFORE elevation/task start so a second launch exits at once.
+# Global\ (not Local\) + try/catch: an elevated owner's mutex may be unopenable (access denied) from a
+# non-elevated launcher, which also means "already running".
+$created = $false
+try {
+    $mutex = New-Object System.Threading.Mutex($true, "Global\HermesAndroidTray", [ref]$created)
+} catch { exit 0 }
+if (-not $created) { exit 0 }    # already running
+
 # ---- run as administrator: re-enter through the elevated scheduled task --------------------------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     $t = Get-ScheduledTask -TaskName "HermesAndroidTray" -ErrorAction SilentlyContinue
-    if ($t) { Start-ScheduledTask -TaskName "HermesAndroidTray" | Out-Null; exit 0 }
+    if ($t) {
+        # release our mutex first so the elevated task instance can take it
+        try { $mutex.ReleaseMutex(); $mutex.Dispose() } catch {}
+        Start-ScheduledTask -TaskName "HermesAndroidTray" | Out-Null; exit 0
+    }
     # no task (e.g. started by hand before install): run unprivileged, best effort
 }
 
-$created = $false
-$mutex = New-Object System.Threading.Mutex($true, "Local\HermesAndroidTray", [ref]$created)
-if (-not $created) { exit 0 }    # already running
+# (mutex already held from the single-instance guard above)
 
 $HH      = Join-Path $env:LOCALAPPDATA "hermes"
 $Launch  = Join-Path $HH "launchers"
@@ -81,7 +92,7 @@ function New-BaseBitmap([int]$n) {
 # Missing or unreadable file -> the drawn icon above, so the tray still starts.
 $RelayIco = Join-Path $Launch "hermes-relay.ico"
 function Get-RelayBitmap([int]$n) {
-    # The PNG entry closest to n (requests above 64 px take the 256 entry) (the .ico has 16-64 and 256; 128 takes 256). System.Drawing.Icon cannot decode the
+    # The PNG entry closest to n (requests above 64 px take the 256 entry) (the .ico has 16/20/24/32/48/64/256; 128 takes 256). System.Drawing.Icon cannot decode the
     # entries above 32 px here, so the PNG bytes are read straight from the .ico directory.
     if (Test-Path $RelayIco) {
         try {

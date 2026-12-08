@@ -32,6 +32,10 @@ class SecureStore(ctx: Context) : Store {
         get() = prefs.getBoolean("global_tabs", false)
         set(v) { prefs.edit().putBoolean("global_tabs", v).apply() }
     /** Settings > Appearance: "Recent" group on top of the Sessions page. */
+    /** Appearance font (see AppFonts); empty = default. */
+    var appFont: String
+        get() = prefs.getString("app_font", "") ?: ""
+        set(v) { prefs.edit().putString("app_font", v).apply() }
     var forceLandscapeImages: Boolean
         get() = prefs.getBoolean("force_landscape_images", false)
         set(v) { prefs.edit().putBoolean("force_landscape_images", v).apply() }

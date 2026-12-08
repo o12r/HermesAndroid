@@ -162,13 +162,13 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
             "approval.request" -> {
                 val ch = p.optJSONArray("choices")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: listOf("once", "deny")
                 c.approval = Approval(p.optString("prompt_id"), p.optString("command"), p.optString("description"), ch,
-                    p.optInt("execution_generation", c.generation))
+                    p.optInt("execution_generation", c.generation), c.messages.lastOrNull()?.uid.orEmpty())
                 if (away) host.alert(host.s(Str.n_approval) + " · " + name, p.optString("command"), force = !host.isVisible(c), profile = c.profile, session = c.id, kind = "approval")
             }
             "clarify.request" -> {
                 val ch = p.optJSONArray("choices")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
                 c.clarify = Clarify(p.optString("prompt_id"), listOf(ClarifyQ("q", p.optString("question"), ch, p.optBoolean("multi_select") && ch.isNotEmpty())),
-                    p.optInt("execution_generation", c.generation))
+                    p.optInt("execution_generation", c.generation), c.messages.lastOrNull()?.uid.orEmpty())
                 if (away) host.alert(host.s(Str.n_clarify) + " · " + name, p.optString("question"), force = !host.isVisible(c), profile = c.profile, session = c.id, kind = "clarify")
             }
             // Answered here or on the PC: the question's notification is stale either way.
@@ -470,14 +470,20 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
         val messages = c.messages
         messages.add(UiMsg("assistant", ""))
         try {
+            // The gateway only stages the bytes; the turn sees an image only when its staged {path, mime} rides in prompt.submit.
+            val staged = org.json.JSONArray()
             for (a in atts.filter { it.isImage }) {
-                g.call("image.attach_bytes", JSONObject().put("session_id", sid).put("filename", a.name)
+                val r = g.call("image.attach_bytes", JSONObject().put("session_id", sid).put("filename", a.name)
                     .put("content_base64", a.payload.substringAfter("base64,")))
+                val res = r.optJSONObject("result") ?: r
+                val path = res.optString("path")
+                if (path.isNotEmpty()) staged.put(JSONObject().put("path", path).put("mime", res.optString("mime", "image/jpeg")))
             }
             val files = atts.filter { !it.isImage }.joinToString("") {
                 if (it.pcPath != null) "File `${it.name}` was uploaded to this PC at: ${it.pcPath}\n\n"
                 else "File `${it.name}`:\n```\n${it.payload}\n```\n\n" }
             val p = JSONObject().put("session_id", sid).put("text", files + text).put("submission_id", submissionId)
+            if (staged.length() > 0) p.put("attachments", staged)
             g.call("prompt.submit", p)
             c.createdHere = false
         } catch (e: Exception) { c.streaming = false; c.localTurnAt = 0L; dropEmpty(c); throw e }

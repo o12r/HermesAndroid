@@ -171,6 +171,13 @@ fun SettingsScreen(vm: ChatViewModel, recreate: () -> Unit) {
                 histTurns = v.toInt(); vm.c.store.setHistoryTurns(v.toInt()) }
             Text(stringResource(R.string.app_icon))
             ChoiceRow(listOf("dark" to stringResource(R.string.icon_dark), "light" to stringResource(R.string.icon_light)), vm.appIcon) { vm.chooseIcon(it) }
+            Text(stringResource(R.string.font_family), style = MaterialTheme.typography.titleSmall)
+            run {
+                val fctx = LocalContext.current
+                val defLabel = stringResource(R.string.font_default)
+                ChoiceField(AppFonts.name, AppFonts.options().map { (k, l) -> k to (l ?: defLabel) }) { k ->
+                    AppFonts.name = k; SecureStore(fctx).appFont = k }
+            }
             var previewPct by remember { mutableStateOf((vm.c.fontScale * 100).toInt()) }
             Text(stringResource(R.string.font_size, previewPct), style = MaterialTheme.typography.titleSmall)
             Slider(

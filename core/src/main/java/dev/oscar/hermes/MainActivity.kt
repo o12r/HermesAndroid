@@ -157,7 +157,9 @@ class MainActivity : ComponentActivity() {
                 "black" -> trueBlack(dynamicDarkColorScheme(ctx))
                 else -> if (sysDark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
             }
-            MaterialTheme(colorScheme = scheme) { Surface(Modifier.fillMaxSize()) { App(vm) { recreate() }; PairConfirm(vm) } }
+            androidx.compose.runtime.remember { AppFonts.name = SecureStore(ctx).appFont; 0 }
+            val typo = androidx.compose.runtime.remember(AppFonts.name) { AppFonts.typography(AppFonts.name) }
+            MaterialTheme(colorScheme = scheme, typography = typo) { Surface(Modifier.fillMaxSize()) { App(vm) { recreate() }; PairConfirm(vm) } }
         }
     }
 }

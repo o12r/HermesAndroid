@@ -36,7 +36,8 @@ data class TaskInfo(val key: String, val kind: String, val status: String, val s
     val ref: String = "")
 /** A queued attachment. [pcPath] (a file already uploaded to the PC) belongs to [hostId], the chat's host at pick time. */
 data class Attachment(val name: String, val isImage: Boolean, val payload: String, val pcPath: String? = null, val hostId: String = "")
-data class Approval(val reqId: String, val command: String, val description: String, val choices: List<String>, val gen: Int? = null)
+data class Approval(val reqId: String, val command: String, val description: String, val choices: List<String>, val gen: Int? = null,
+    /** uid of the message this prompt follows (empty = end of transcript). */ val afterUid: String = "")
 data class Project(val id: String, val name: String, val path: String?, val isHome: Boolean, val isAuto: Boolean,
     val archived: Boolean, val sessionIds: List<String>, val homeCwd: String? = null)
 /** A PC screen for the screen manager. kind: physical | screen-off | agent; role: main | secondary (index 1, 2, ...). */
@@ -45,7 +46,8 @@ data class PcScreen(val name: String, val kind: String, val role: String, val in
     val title: String? = null, val project: String? = null)
 data class ClarifyQ(val qid: String, val question: String, val choices: List<String>, val multi: Boolean = false)
 /** One PC resource sample from the relay's GET /pc/stats (percentages, gpu null when unavailable). */
-data class Clarify(val reqId: String, val questions: List<ClarifyQ>, val gen: Int? = null)  // gen != null: canonical prompt
+data class Clarify(val reqId: String, val questions: List<ClarifyQ>, val gen: Int? = null,
+    val afterUid: String = "")  // gen != null: canonical prompt
 
 /** State of one conversation. Kept per chat so several can run at once and events never land in the wrong one. */
 class Chat(val profile: String, id: String?, title: String?,

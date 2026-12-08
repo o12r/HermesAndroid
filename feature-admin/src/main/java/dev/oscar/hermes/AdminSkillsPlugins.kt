@@ -89,6 +89,8 @@ internal fun SkillsHub(vm: ChatViewModel, prof: String, onOpen: (SkillTarget) ->
     val hits = ctl.hubSkills
     val busy = ctl.hubSkillsBusy
     val err = ctl.hubSkillsError
+    var sort by rememberSaveable { mutableStateOf(HubSort.Relevance.name) }
+    val sortMode = HubSort.valueOf(sort)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -98,6 +100,12 @@ internal fun SkillsHub(vm: ChatViewModel, prof: String, onOpen: (SkillTarget) ->
             Button(enabled = q.isNotBlank() && !busy,
                 onClick = { scope.launch { ctl.searchSkills(hid, q.trim(), prof) } }) {
                 Text(stringResource(R.string.skl_hub_search))
+            }
+        }
+        if (!hits.isNullOrEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(HubSort.Relevance to R.string.skl_sort_relevance, HubSort.Downloads to R.string.skl_sort_downloads,
+                HubSort.Name to R.string.skl_sort_name).forEach { (m, label) ->
+                FilterChip(selected = sortMode == m, onClick = { sort = m.name }, label = { Text(stringResource(label)) })
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -117,7 +125,7 @@ internal fun SkillsHub(vm: ChatViewModel, prof: String, onOpen: (SkillTarget) ->
                 }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(hits, key = { "hub:" + it.text("identifier") + it.text("name") }) { h ->
+                    items(sortHubSkills(hits, sortMode), key = { "hub:" + it.text("identifier") + it.text("name") }) { h ->
                         HubSkillRow(h) { onOpen(SkillTarget(h.text("name"), h, false)) }
                     }
                 }
@@ -132,7 +140,8 @@ private fun HubSkillRow(h: JSONObject, onClick: () -> Unit) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(h.text("name"), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             h.text("description").takeIf { it.isNotBlank() }?.let { Muted(it, 2) }
-            Text(stringResource(R.string.skl_source_trust, h.text("source"), h.text("trust_level")),
+            Text(stringResource(R.string.skl_source_trust, h.text("source"), h.text("trust_level")) +
+                (h.hubInstalls()?.let { " · " + stringResource(R.string.skl_installs, formatInstalls(it)) } ?: ""),
                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

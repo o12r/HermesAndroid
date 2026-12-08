@@ -114,6 +114,37 @@ class SkillPluginController(val hub: ChatController) {
         client.newCall(req).execute().use { r -> parse(r.code, r.body?.string().orEmpty()) }
     }
 
+    /** Profile create / clone in flight, and its last error (null = none). */
+    var profileBusy by mutableStateOf(false)
+    var profileError by mutableStateOf<String?>(null)
+
+    /** Creates profile [name] on [hostId] as a background job on the PC. With [cloneFrom] config, keys, skills and persona are copied;
+     *  [sessions] / [memory] add that profile's sessions / memory. Progress shows in [profileBusy] / [profileError]. */
+    fun createProfile(hostId: String, name: String, cloneFrom: String?, sessions: Boolean, memory: Boolean, onDone: () -> Unit = {}) {
+        if (profileBusy) return
+        profileBusy = true; profileError = null
+        scope.launch {
+            try {
+                val b = JSONObject().put("name", name).put("sessions", sessions).put("memory", memory)
+                if (cloneFrom != null) b.put("clone_from", cloneFrom)
+                val job = post("profiles/create", b, 60, hostId).optString("job")
+                val deadline = System.currentTimeMillis() + 20 * 60_000L
+                while (true) {
+                    kotlinx.coroutines.delay(2000)
+                    val r = get("profiles/job", mapOf("id" to job), hostId)
+                    val st = r.optString("state")
+                    if (st == "done") break
+                    if (st == "error") throw ApiException(r.optString("error").ifBlank { "profile create failed" })
+                    if (System.currentTimeMillis() > deadline) throw ApiException("timed out waiting for the PC")
+                }
+                hub.conn.connection(hostId)?.scanProfilesNow()
+                onDone()
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { profileError = e.message ?: e.javaClass.simpleName
+            } finally { profileBusy = false }
+        }
+    }
+
     /** One client per timeout value (rebuilt only when the host's base client changes). */
     private val writeClients = ConcurrentHashMap<Long, Pair<okhttp3.OkHttpClient, okhttp3.OkHttpClient>>()
 
@@ -289,4 +320,23 @@ class SkillPluginController(val hub: ChatController) {
         /** Relay install/uninstall timeout per profile (the relay's own cap is 120 s). */
         const val WRITE_TIMEOUT_S = 120L
     }
+}
+
+/** Sort modes of the skill-hub search results (Relevance = the order the hubs returned). */
+enum class HubSort { Relevance, Downloads, Name }
+
+/** Install/download count of a hub result, or null when the source does not report one. */
+fun JSONObject.hubInstalls(): Long? = if (has("installs") && !isNull("installs")) optLong("installs") else null
+
+fun sortHubSkills(l: List<JSONObject>, s: HubSort): List<JSONObject> = when (s) {
+    HubSort.Relevance -> l
+    HubSort.Downloads -> l.sortedByDescending { it.hubInstalls() ?: -1L }   // stable; unknown counts last
+    HubSort.Name -> l.sortedBy { it.optString("name").lowercase() }
+}
+
+/** 950 -> "950", 12345 -> "12.3k", 2400000 -> "2.4M". */
+fun formatInstalls(n: Long): String = when {
+    n < 1_000 -> n.toString()
+    n < 1_000_000 -> String.format(java.util.Locale.ROOT, "%.1fk", n / 1_000.0).removeSuffix(".0k") .let { if (it.endsWith("k")) it else it + "k" }
+    else -> String.format(java.util.Locale.ROOT, "%.1fM", n / 1_000_000.0).removeSuffix(".0M").let { if (it.endsWith("M")) it else it + "M" }
 }

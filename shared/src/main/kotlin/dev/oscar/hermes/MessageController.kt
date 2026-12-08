@@ -400,9 +400,21 @@ class MessageController(val hub: ChatController) {
                 sendMessage(if (cont) s(Str.continue_msg) else l.first, if (cont) emptyList() else l.second, c) } }
             // Like the desktop: these are session mutations, not slash.exec commands.
             "compress" -> compressChat(arg, c)
+            "reload-mcp", "reload_mcp" -> reloadMcp(c)
             "branch", "fork" -> branchWhole(arg, c)
             else -> if (hub.hotfix.serverSlash) serverSlash(t, c) else note(s(Str.err_desktop_only, t))
         }
+    }
+
+    /** /reload-mcp: bring this profile's live MCP servers in step with its config (gateway reload.mcp, confirmed). */
+    fun reloadMcp(c: Chat = hub.cur) = scope.launch {
+        try {
+            val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
+            val r = g.call("reload.mcp", JSONObject().put("session_id", sid).put("confirm", true))
+            val bad = r.optJSONArray("unavailable")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
+            noteIn(c, if (bad.isEmpty()) s(Str.note_mcp_reloaded) else s(Str.note_mcp_reloaded_bad, bad.joinToString(", ")))
+        } catch (e: CancellationException) { throw e
+        } catch (e: Exception) { hub.conn.fail(e) }
     }
 
     /** /compress [focus]: summarise older context into a continuation session (Hermes moves this chat to it). */
