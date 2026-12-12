@@ -176,6 +176,7 @@ class ChatEngine(private val host: EngineHost, private val scope: CoroutineScope
             "clarify.settled" -> { if (c.clarify?.reqId == p.optString("prompt_id")) c.clarify = null; platform.clearAlerts(c.id, "clarify") }
             "subagent.spawn_requested", "subagent.start", "subagent.thinking", "subagent.text", "subagent.tool",
             "subagent.progress", "subagent.complete", "background.complete" -> taskEvent(c, type, p)
+            "btw.complete" -> c.messages.add(UiMsg("system", host.s(Str.note_btw, p.str("question"), p.str("text"))))
             "session.title" -> p.optString("title").ifBlank { null }?.let { c.title = it }
             "error" -> { val msg = p.optString("message").ifBlank { "Hermes error" }
                 c.streaming = false; c.localTurnAt = 0L; c.status = null; dropEmpty(c); c.messages.add(UiMsg("system", "⚠ $msg"))

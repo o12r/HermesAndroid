@@ -578,4 +578,6 @@ val SLASH_COMMANDS = listOf(
     "/new" to "cmd_new", "/model" to "cmd_model", "/think" to "cmd_think",
     "/retry" to "cmd_retry", "/stop" to "cmd_stop", "/profile" to "cmd_profile",
     "/sessions" to "cmd_sessions", "/delete" to "cmd_delete", "/help" to "cmd_help", "/reload-mcp" to "cmd_reload_mcp",
+    "/undo" to "cmd_undo", "/save" to "cmd_save", "/reload-skills" to "cmd_reload_skills", "/steer" to "cmd_steer",
+    "/queue" to "cmd_queue", "/bg" to "cmd_bg", "/btw" to "cmd_btw", "/resume" to "cmd_resume",
 )

@@ -299,6 +299,7 @@ fun SessionsScreen(vm: ChatViewModel) {
                         var pname by remember(clone) { mutableStateOf("") }
                         var withSessions by remember(clone) { mutableStateOf(false) }
                         var withMemory by remember(clone) { mutableStateOf(false) }
+                        var withProj by remember(clone) { mutableStateOf(false) }
                         val ctl = vm.c.skp
                         val valid = Regex("[a-z0-9][a-z0-9_-]{0,63}").matches(pname) && pname != "default"
                         Column(Modifier.fillMaxWidth().background(cs.surfaceVariant).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -311,7 +312,9 @@ fun SessionsScreen(vm: ChatViewModel) {
                                     Checkbox(withSessions, { withSessions = it }, enabled = !ctl.profileBusy)
                                     Text(stringResource(R.string.prof_keep_sessions), Modifier.padding(end = 12.dp))
                                     Checkbox(withMemory, { withMemory = it }, enabled = !ctl.profileBusy)
-                                    Text(stringResource(R.string.prof_keep_memory))
+                                    Text(stringResource(R.string.prof_keep_memory), Modifier.padding(end = 12.dp))
+                                    Checkbox(withProj, { withProj = it }, enabled = !ctl.profileBusy)
+                                    Text(stringResource(R.string.prof_keep_projects))
                                 }
                             }
                             ctl.profileError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -320,7 +323,11 @@ fun SessionsScreen(vm: ChatViewModel) {
                                 Spacer(Modifier.weight(1f))
                                 TextButton(onClick = { profDlg = null }) { Text(stringResource(R.string.cancel)) }
                                 TextButton(enabled = valid && !ctl.profileBusy, onClick = {
-                                    ctl.createProfile(hid, pname, if (clone) prof else null, clone && withSessions, clone && withMemory) { profDlg = null }
+                                    ctl.createProfile(hid, pname, if (clone) prof else null, clone && withSessions, clone && withMemory) {
+                                        if (clone && withProj) vm.c.clone.start(CloneSpec(hid, prof, hid, pname,
+                                            projects = vm.c.projectsOf(hid, prof).filter { !it.isHome && !it.isAuto && !it.archived && it.path != null }))
+                                        profDlg = null
+                                    }
                                 }) { Text(stringResource(if (clone) R.string.prof_do_clone else R.string.prof_do_create)) }
                             }
                         }
@@ -513,6 +520,7 @@ private fun AndCopyForm(vm: ChatViewModel, src: AndCopySrc, onDismiss: () -> Uni
     var withConfig by remember(src) { mutableStateOf(false) }
     var withProjects by remember(src) { mutableStateOf(true) }
     var withSessions by remember(src) { mutableStateOf(true) }
+    var withProjSessions by remember(src) { mutableStateOf(false) }
     val profiles = hub.profilesOf(dstHost)
     val targetProjects = hub.projectsOf(dstHost, dstProf).filter { !it.isHome && !it.isAuto && !it.archived && it.path != null }
     val srcProfSessions = hub.hostSessions["${src.hid}|${src.prof}"].orEmpty().filter { visibleSession(it) }
@@ -544,6 +552,10 @@ private fun AndCopyForm(vm: ChatViewModel, src: AndCopySrc, onDismiss: () -> Uni
         Pick(stringResource(R.string.copy_profile), dstProf, profiles.map { p -> p to { dstProf = p; dstProj = null } })
         if (src.sess != null) Pick(stringResource(R.string.copy_project), dstProj?.name ?: keepFolder,
             listOf(keepFolder to { dstProj = null }) + targetProjects.map { p -> p.name to { dstProj = p } })
+        if (src.proj != null) Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(withProjSessions, { withProjSessions = it }, enabled = !ctl.busy)
+            Text(stringResource(R.string.copy_sessions) + " (${src.proj.sessionIds.size})", style = MaterialTheme.typography.bodySmall)
+        }
         if (src.sess == null && src.proj == null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(withConfig, { withConfig = it }, enabled = !ctl.busy)
@@ -565,7 +577,7 @@ private fun AndCopyForm(vm: ChatViewModel, src: AndCopySrc, onDismiss: () -> Uni
             TextButton(enabled = !ctl.busy, onClick = {
                 val spec = when {
                     src.sess != null -> CloneSpec(src.hid, src.prof, dstHost, dstProf, listOf(src.sess.id), dstProj?.path)
-                    src.proj != null -> CloneSpec(src.hid, src.prof, dstHost, dstProf, src.proj.sessionIds, null, listOf(src.proj))
+                    src.proj != null -> CloneSpec(src.hid, src.prof, dstHost, dstProf, if (withProjSessions) src.proj.sessionIds else emptyList(), null, listOf(src.proj))
                     else -> CloneSpec(src.hid, src.prof, dstHost, dstProf,
                         if (withSessions) srcProfSessions.map { it.id } else emptyList(), null,
                         if (withProjects) srcProjects else emptyList(), withConfig)

@@ -64,13 +64,17 @@ class CloneController(val hub: ChatController) {
         busy = true; error = null; info = null
         hub.scope.launch {
             try {
-                var nProj = 0; var nSess = 0
+                var nProj = 0; var nSess = 0; var nEmpty = 0
                 val dst = hub.conn.gatewayFor(spec.dstHost, spec.dstProf)
                 for ((i, p) in spec.projects.withIndex()) {
                     val folder = p.path ?: continue
                     info = t("clone_progress_projects", "Copying projects %1\$d/%2\$d", i + 1, spec.projects.size)
                     if (hub.projectsOf(spec.dstHost, spec.dstProf).any { it.path == folder }) continue
-                    if (spec.dstHost != spec.srcHost) hub.pc.fsCall("mkdir", folder, hostId = spec.dstHost)
+                    if (spec.dstHost != spec.srcHost) {
+                        // Same path already on the target: the project points to it; otherwise an empty folder is created (files are not copied).
+                        val exists = runCatching { hub.pc.fsCall("stat", folder, hostId = spec.dstHost).optBoolean("dir") }.getOrDefault(false)
+                        if (!exists) { hub.pc.fsCall("mkdir", folder, hostId = spec.dstHost); nEmpty++ }
+                    }
                     dst.call("projects.create", JSONObject().put("name", p.name.trim()).put("folders", JSONArray().put(folder)).put("primary_path", folder))
                     nProj++
                 }
@@ -90,7 +94,8 @@ class CloneController(val hub: ChatController) {
                 }
                 hub.refreshHost(spec.dstHost)
                 if (spec.dstHost == hub.activeHostId() && spec.dstProf == hub.defaultProfileOf(spec.dstHost)) hub.conn.refreshSessions()
-                info = t("clone_done", "Copied: %1\$d projects, %2\$d sessions%3\$s", nProj, nSess, if (cfgDone) t("clone_done_config", ", config") else "")
+                info = t("clone_done", "Copied: %1\$d projects, %2\$d sessions%3\$s", nProj, nSess, if (cfgDone) t("clone_done_config", ", config") else "") +
+                    (if (nEmpty > 0) t("clone_done_empty", " (%1\$d folders created empty on the target; files are not copied)", nEmpty) else "")
                 onDone()
             } catch (e: CancellationException) { throw e
             } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName

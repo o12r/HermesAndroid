@@ -402,8 +402,69 @@ class MessageController(val hub: ChatController) {
             "compress" -> compressChat(arg, c)
             "reload-mcp", "reload_mcp" -> reloadMcp(c)
             "branch", "fork" -> branchWhole(arg, c)
+            "undo" -> undoTurns(arg, c)
+            "save" -> saveChat(arg, c)
+            "reload-skills", "reload_skills" -> reloadSkills(c)
+            "steer" -> if (arg.isBlank()) note(s(Str.usage_steer)) else steer(arg, c)
+            "queue" -> if (arg.isBlank()) note(s(Str.usage_queue)) else c.queue.add(arg)
+            "bg", "background" -> if (arg.isBlank()) note(s(Str.usage_bg)) else sideAgent("prompt.background", arg, s(Str.note_bg_started), c)
+            "btw" -> if (arg.isBlank()) note(s(Str.usage_btw)) else sideAgent("prompt.btw", arg, null, c)
+            "resume" -> if (arg.isBlank()) hub.openPage("sessions") else {
+                val hit = hub.conn.sessions.firstOrNull { it.id == arg } ?: hub.conn.sessions.firstOrNull { it.title.equals(arg, true) }
+                    ?: hub.conn.sessions.firstOrNull { it.title?.contains(arg, true) == true }
+                if (hit == null) note(s(Str.note_no_session, arg)) else open(hit, c.hostId, c.profile)
+            }
             else -> if (hub.hotfix.serverSlash) serverSlash(t, c) else note(s(Str.err_desktop_only, t))
         }
+    }
+
+    /** /undo [N]: drop the last N user turns (gateway session.undo each), then reload the transcript. */
+    fun undoTurns(arg: String, c: Chat = hub.cur) {
+        if (c.streaming) { noteIn(c, s(Str.note_busy_cmd)); return }
+        val n = (arg.toIntOrNull() ?: 1).coerceIn(1, 50)
+        scope.launch {
+            try {
+                val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
+                var done = 0
+                repeat(n) { if (g.call("session.undo", JSONObject().put("session_id", sid)).optInt("removed", 0) > 0) done++ }
+                if (done > 0) loadMessagesInto(c)
+                noteIn(c, if (done > 0) s(Str.note_undone, done) else s(Str.note_nothing_undo))
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { hub.conn.fail(e) }
+        }
+    }
+
+    /** /save [json]: the gateway writes a json snapshot under the profile's sessions/saved (no format/filename params exist). */
+    fun saveChat(arg: String, c: Chat = hub.cur) {
+        val fmt = arg.substringBefore(' ').lowercase()
+        if (fmt.isNotEmpty() && fmt != "json") { noteIn(c, s(Str.note_save_fmt)); return }
+        scope.launch {
+            try {
+                val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
+                noteIn(c, s(Str.note_saved, g.call("session.save", JSONObject().put("session_id", sid)).optString("file")))
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { hub.conn.fail(e) }
+        }
+    }
+
+    /** /reload-skills: gateway skills.reload; shows its summary text. */
+    fun reloadSkills(c: Chat = hub.cur) = scope.launch {
+        try {
+            val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
+            val r = g.call("skills.reload", JSONObject().put("session_id", sid).put("profile", c.profile))
+            noteIn(c, s(Str.note_skills_reloaded, r.optString("output")))
+        } catch (e: CancellationException) { throw e
+        } catch (e: Exception) { hub.conn.fail(e) }
+    }
+
+    /** /bg and /btw: spawn a side agent; the answer arrives later as background.complete / btw.complete. */
+    fun sideAgent(method: String, text: String, started: String?, c: Chat = hub.cur) = scope.launch {
+        try {
+            val g = hub.conn.gatewayFor(c.hostId, c.profile); val sid = hub.conn.ensureLive(g, c)
+            g.call(method, JSONObject().put("session_id", sid).put("text", text))
+            if (started != null) noteIn(c, started)
+        } catch (e: CancellationException) { throw e
+        } catch (e: Exception) { hub.conn.fail(e) }
     }
 
     /** /reload-mcp: bring this profile's live MCP servers in step with its config (gateway reload.mcp, confirmed). */
