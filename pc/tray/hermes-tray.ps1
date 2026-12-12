@@ -494,6 +494,10 @@ $tray = New-Object System.Windows.Forms.NotifyIcon
 $ToastId = "HermesAndroid.Tray"
 $ToastPng = Join-Path $Launch "hermes-tray.png"
 try {
+    # Name the png after the .ico content so a changed icon is a new IconUri (Windows caches toast icons by path).
+    $icoHash = if (Test-Path $RelayIco) { (Get-FileHash $RelayIco -Algorithm MD5).Hash.Substring(0, 8) } else { "base" }
+    Get-ChildItem $Launch -Filter "hermes-tray-*.png" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    $ToastPng = Join-Path $Launch "hermes-tray-$icoHash.png"
     $b = Get-RelayBitmap 128; $b.Save($ToastPng, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
     $rk = "HKCU:\Software\Classes\AppUserModelId\$ToastId"
     if (-not (Test-Path $rk)) { New-Item -Path $rk -Force | Out-Null }
@@ -547,6 +551,21 @@ $menu.Items.Add((T "Check for updates" "检查更新")).add_Click({
         } elseif ($script:updTries -gt 240) { $script:updTimer.Stop(); $toast.Show(5000, "Hermes relay", (T "Update timed out." "更新超时。"), "Warning") }
     })
     $script:updTimer.Start() })
+$menu.Items.Add((T "Install desktop client" "安装桌面客户端")).add_Click({
+    $res = Join-Path $Launch "install-desktop-result.txt"
+    Remove-Item $res -Force -ErrorAction SilentlyContinue
+    $toast.Show(4000, "Hermes relay", (T "Downloading the desktop client…" "正在下载桌面客户端…"), "Info")
+    Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$(Join-Path $Launch 'install-desktop.ps1')`"" -WindowStyle Hidden
+    $script:idTimer = New-Object System.Windows.Forms.Timer; $script:idTimer.Interval = 2000; $script:idTries = 0
+    $script:idTimer.add_Tick({
+        $script:idTries++
+        if (Test-Path $res) {
+            $script:idTimer.Stop(); $r = (Get-Content $res -Raw).Trim()
+            if ($r -like "installed*") { $toast.Show(8000, "Hermes relay", (T "Desktop client $($r.Substring(10)) installed." "桌面客户端 $($r.Substring(10)) 已安装。"), "Info") }
+            else { $toast.Show(8000, "Hermes relay", (T "Desktop install failed: " "桌面客户端安装失败：") + $r.Substring([Math]::Min(5, $r.Length)), "Warning") }
+        } elseif ($script:idTries -gt 900) { $script:idTimer.Stop(); $toast.Show(5000, "Hermes relay", (T "Desktop install timed out." "桌面客户端安装超时。"), "Warning") }
+    })
+    $script:idTimer.Start() })
 # ---- agent virtual screen (hermes-vdisplay.py; driver installed by install.ps1)
 $VdPy  = Join-Path $env:LOCALAPPDATA "hermes\hermes-agent\venv\Scripts\python.exe"
 function Vd([string[]]$a) {
